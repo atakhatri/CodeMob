@@ -390,23 +390,108 @@ object PythonInterpreter {
             add("hasattr") { args, _, _ ->
                 val obj = args.getOrNull(0)
                 val name = args.getOrNull(1)?.toString() ?: ""
-                obj is PyInstance && (obj.fields.containsKey(name) || obj.pyClass.lookup(name).first)
+                when (obj) {
+                    is PyInstance -> name == "__dict__" || name == "__class__" ||
+                        obj.fields.containsKey(name) || obj.pyClass.lookup(name).first
+                    is PyClass -> name == "__dict__" || name == "__name__" || name == "__bases__" ||
+                        obj.lookup(name).first
+                    is PyModule -> name == "__name__" || obj.members.containsKey(name)
+                    else -> false
+                }
             }
             add("getattr") { args, _, line ->
                 val obj = args.getOrNull(0)
                 val name = args.getOrNull(1)?.toString() ?: ""
-                if (obj is PyInstance) {
-                    if (obj.fields.containsKey(name)) return@add obj.fields[name]
-                    val (found, v) = obj.pyClass.lookup(name)
-                    if (found) return@add v
+                try {
+                    evalAttr(obj, name, line)
+                } catch (_: PyError) {
+                    if (args.size >= 3) args[2]
+                    else throw PyError(line, "AttributeError: object has no attribute '$name'")
                 }
-                if (args.size >= 3) args[2] else throw PyError(line, "AttributeError: object has no attribute '$name'")
             }
             add("setattr") { args, _, line ->
-                val obj = args.getOrNull(0) as? PyInstance ?: throw PyError(line, "TypeError: setattr target must be an instance")
+                val target = args.getOrNull(0)
                 val name = args.getOrNull(1)?.toString() ?: ""
-                obj.fields[name] = args.getOrNull(2)
+                val value = args.getOrNull(2)
+                when (target) {
+                    is PyInstance -> {
+                        if (name == "__dict__" && value is Map<*, *>) {
+                            target.fields.clear()
+                            value.forEach { (k, v) -> target.fields[k.toString()] = v }
+                        } else {
+                            target.fields[name] = value
+                        }
+                    }
+                    is PyClass -> target.attrs[name] = value
+                    else -> throw PyError(line, "TypeError: setattr target must be an instance or class")
+                }
                 null
+            }
+            add("delattr") { args, _, line ->
+                val target = args.getOrNull(0)
+                val name = args.getOrNull(1)?.toString() ?: ""
+                when (target) {
+                    is PyInstance -> {
+                        if (!target.fields.containsKey(name)) {
+                            throw PyError(line, "AttributeError: '${target.pyClass.name}' object has no attribute '$name'")
+                        }
+                        target.fields.remove(name)
+                    }
+                    is PyClass -> target.attrs.remove(name)
+                    else -> throw PyError(line, "TypeError: delattr target must be an instance or class")
+                }
+                null
+            }
+            add("vars") { args, _, line ->
+                val target = args.firstOrNull()
+                    ?: throw PyError(line, "TypeError: vars() expects an object argument")
+                when (target) {
+                    is PyInstance -> target.fields
+                    is PyClass -> target.attrs
+                    is PyModule -> target.members.toMutableMap()
+                    else -> throw PyError(line, "TypeError: vars() argument must have __dict__ attribute")
+                }
+            }
+            add("dir") { args, _, _ ->
+                val target = args.firstOrNull()
+                val names = linkedSetOf<String>()
+                when (target) {
+                    is PyInstance -> {
+                        names.addAll(listOf("__class__", "__dict__"))
+                        names.addAll(target.fields.keys)
+                        var cur: List<PyClass> = listOf(target.pyClass)
+                        val visited = mutableSetOf<PyClass>()
+                        while (cur.isNotEmpty()) {
+                            val next = mutableListOf<PyClass>()
+                            for (c in cur) {
+                                if (visited.add(c)) {
+                                    names.addAll(c.attrs.keys)
+                                    next.addAll(c.bases)
+                                }
+                            }
+                            cur = next
+                        }
+                    }
+                    is PyClass -> {
+                        names.addAll(listOf("__bases__", "__dict__", "__name__"))
+                        names.addAll(target.attrs.keys)
+                    }
+                    is PyModule -> names.addAll(target.members.keys)
+                }
+                names.sorted().toMutableList<Any?>()
+            }
+            add("issubclass") { args, _, line ->
+                val sub = args.getOrNull(0) as? PyClass
+                    ?: throw PyError(line, "TypeError: issubclass() arg 1 must be a class")
+                val base = args.getOrNull(1) as? PyClass
+                    ?: throw PyError(line, "TypeError: issubclass() arg 2 must be a class")
+                isClassOrSubclass(sub, base)
+            }
+            add("callable") { args, _, _ ->
+                val x = args.firstOrNull()
+                x is PyFunction || x is PyLambda || x is PyBuiltinFunc || x is PyClass ||
+                    x is BoundUserMethod || x is BoundBuiltinMethod ||
+                    (x is PyInstance && x.pyClass.lookup("__call__").first)
             }
             add("staticmethod") { args, _, _ ->
                 val f = args.firstOrNull() as? PyFunction
@@ -577,7 +662,14 @@ object PythonInterpreter {
                 is PyTarget.Attr -> {
                     val obj = eval(target.obj, env)
                     when (obj) {
-                        is PyInstance -> obj.fields[target.name] = value
+                        is PyInstance -> {
+                            if (target.name == "__dict__" && value is Map<*, *>) {
+                                obj.fields.clear()
+                                value.forEach { (k, v) -> obj.fields[k.toString()] = v }
+                            } else {
+                                obj.fields[target.name] = value
+                            }
+                        }
                         is PyClass -> obj.attrs[target.name] = value
                         else -> throw PyError(target.line, "AttributeError: cannot set attribute '${target.name}'")
                     }
@@ -743,8 +835,14 @@ object PythonInterpreter {
 
         private fun evalAttr(obj: Any?, name: String, line: Int): Any? {
             return when (obj) {
-                is PyModule -> obj.members[name] ?: throw PyError(line, "AttributeError: module '${obj.name}' has no attribute '$name'")
+                is PyModule -> {
+                    if (name == "__name__") return obj.name
+                    if (name == "__dict__") return obj.members.toMutableMap()
+                    obj.members[name] ?: throw PyError(line, "AttributeError: module '${obj.name}' has no attribute '$name'")
+                }
                 is PyInstance -> {
+                    if (name == "__dict__") return obj.fields
+                    if (name == "__class__") return obj.pyClass
                     if (obj.fields.containsKey(name)) return obj.fields[name]
                     val (found, member) = obj.pyClass.lookup(name)
                     if (!found) throw PyError(line, "AttributeError: '${obj.pyClass.name}' object has no attribute '$name'")
@@ -759,9 +857,21 @@ object PythonInterpreter {
                     }
                 }
                 is PyClass -> {
+                    if (name == "__name__") return obj.name
+                    if (name == "__dict__") return obj.attrs
+                    if (name == "__bases__") return PyTuple(obj.bases)
                     val (found, member) = obj.lookup(name)
                     if (!found) throw PyError(line, "AttributeError: class '${obj.name}' has no attribute '$name'")
                     if (member is PyFunction && member.isClassMethod) BoundUserMethod(obj, member) else member
+                }
+                is PyFunction -> {
+                    if (name == "__name__") return obj.name
+                    throw PyError(line, "AttributeError: 'function' object has no attribute '$name'")
+                }
+                is BoundUserMethod -> {
+                    if (name == "__name__") return obj.func.name
+                    if (name == "__self__") return obj.receiver
+                    throw PyError(line, "AttributeError: 'method' object has no attribute '$name'")
                 }
                 else -> BoundBuiltinMethod(obj, name)
             }

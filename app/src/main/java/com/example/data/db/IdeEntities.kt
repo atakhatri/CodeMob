@@ -20,7 +20,13 @@ data class EditorSettingsEntity(
     val gitAuthToken: String = "",
     val safTreeUri: String = "",
     val safTreeName: String = "",
-    val githubReleaseUrl: String = ""
+    val githubReleaseUrl: String = "",
+    val colorPalette: String = "blue",
+    val aiModeEnabled: Boolean = false,
+    val aiProvider: String = "gemini",
+    val aiApiKey: String = "",
+    val aiModel: String = "gemini-2.5-flash",
+    val aiBaseUrl: String = ""
 )
 
 @Entity(tableName = "keyboard_shortcuts")

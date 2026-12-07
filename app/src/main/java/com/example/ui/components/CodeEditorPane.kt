@@ -22,10 +22,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.border
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,6 +76,7 @@ fun CodeEditorPane(
     onFindQueryChange: (String) -> Unit,
     onFindNext: (Int) -> Unit,
     onCloseFind: () -> Unit,
+    onRefreshAiKeys: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val activeTab = state.activeTab ?: return
@@ -343,13 +347,17 @@ fun CodeEditorPane(
             }
         }
 
-        // Customizable Mobile Quick-Insert Productivity Bar
+        // Customizable Mobile Quick-Insert Productivity Bar (with AI Mode smart suggestions)
         HorizontalDivider(thickness = 1.dp, color = syntax.hairline)
         QuickProductivityBar(
             quickKeysCsv = state.settings.quickKeysCsv,
+            aiModeActive = state.settings.aiModeEnabled && state.settings.aiApiKey.isNotBlank(),
+            aiSuggestedKeys = state.aiSuggestedKeys,
+            isAiSuggesting = state.isAiSuggestingKeys,
             canUndo = activeTab.undoStack.isNotEmpty(),
             canRedo = activeTab.redoStack.isNotEmpty(),
             onInsertToken = onInsertQuickToken,
+            onRefreshAiKeys = onRefreshAiKeys,
             onUndo = onUndo,
             onRedo = onRedo,
             onToggleComment = onToggleComment
@@ -360,9 +368,13 @@ fun CodeEditorPane(
 @Composable
 private fun QuickProductivityBar(
     quickKeysCsv: String,
+    aiModeActive: Boolean,
+    aiSuggestedKeys: List<String>,
+    isAiSuggesting: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     onInsertToken: (String) -> Unit,
+    onRefreshAiKeys: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onToggleComment: () -> Unit
@@ -392,6 +404,63 @@ private fun QuickProductivityBar(
             onClick = onRedo
         )
         QuickTextKey(label = "CMT", onClick = onToggleComment, isAction = true)
+
+        if (aiModeActive) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier
+                    .clickable(onClick = onRefreshAiKeys)
+                    .testTag("ai_suggest_keys_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isAiSuggesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = "Refresh AI Key Suggestions",
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "AI",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+            aiSuggestedKeys.forEach { token ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .clickable { onInsertToken(token) }
+                        .testTag("ai_quick_key_$token")
+                ) {
+                    Text(
+                        text = token,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
 
         keys.forEach { token ->
             QuickTextKey(label = token, onClick = { onInsertToken(token) })

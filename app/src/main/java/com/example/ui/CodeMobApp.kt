@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -63,7 +64,10 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -84,16 +88,19 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.ui.components.CodeEditorPane
+import com.example.ui.components.CodeMobSplashScreen
 import com.example.ui.components.EmptyEditorState
 import com.example.ui.components.IdeHeaderBar
 import com.example.ui.components.IntegratedTerminalPanel
 import com.example.ui.components.OpenFileTabsStrip
+import com.example.ui.panels.AiChatScreen
 import com.example.ui.panels.ExplorerPanel
 import com.example.ui.panels.GitControlPanel
 import com.example.ui.panels.ReferencePanel
 import com.example.ui.panels.SettingsShortcutsPanel
 import com.example.ui.panels.UnifiedDiffModal
 import com.example.ui.theme.CodeMobTheme
+import com.example.ui.theme.EditorColorPalette
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalSyntaxColors
 import com.example.update.AppUpdateChecker
@@ -171,14 +178,18 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
         }
     }
 
-    // Back navigation handler for overlays & Zen Mode
+    var showSplash by rememberSaveable { mutableStateOf(true) }
+
+    // Back navigation handler for overlays, AI Chat & Zen Mode
     BackHandler(
-        enabled = state.activeDiffPath != null ||
+        enabled = state.isAiChatOpen ||
+            state.activeDiffPath != null ||
             state.isSidebarOpen ||
             state.settings.zenMode ||
             state.isTerminalOpen
     ) {
         when {
+            state.isAiChatOpen -> viewModel.closeAiChat()
             state.activeDiffPath != null -> viewModel.closeDiffViewer()
             state.isSidebarOpen -> viewModel.closeSidebar()
             state.settings.zenMode -> viewModel.toggleZenMode()
@@ -186,7 +197,10 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
         }
     }
 
-    CodeMobTheme(darkTheme = state.settings.darkTheme) {
+    CodeMobTheme(
+        darkTheme = state.settings.darkTheme,
+        palette = EditorColorPalette.fromId(state.settings.colorPalette)
+    ) {
         val syntax = LocalSyntaxColors.current
 
         BoxWithConstraints(
@@ -285,7 +299,8 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                                 onOpenGitBranchSwitcher = { viewModel.openSidebar(SidebarSection.GIT) },
                                 onFindQueryChange = viewModel::updateFindQuery,
                                 onFindNext = viewModel::nextFindMatch,
-                                onCloseFind = viewModel::toggleFindBar
+                                onCloseFind = viewModel::toggleFindBar,
+                                onRefreshAiKeys = viewModel::refreshAiAccessoryKeysNow
                             )
                         } else {
                             EmptyEditorState(
@@ -556,6 +571,23 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                 )
             }
 
+            // Dedicated Full-Screen AI Agent Chatbot Page
+            AnimatedVisibility(
+                visible = state.isAiChatOpen,
+                enter = slideInVertically { it / 6 } + fadeIn(),
+                exit = slideOutVertically { it / 6 } + fadeOut()
+            ) {
+                AiChatScreen(
+                    state = state,
+                    onClose = viewModel::closeAiChat,
+                    onSendPrompt = viewModel::sendAiChatMessage,
+                    onToggleIncludeFile = viewModel::toggleAiIncludeActiveFile,
+                    onClearChat = viewModel::clearAiChat,
+                    onInsertCodeSnippet = viewModel::insertCodeSnippetFromAi,
+                    onUpdateSettings = viewModel::updateSettings
+                )
+            }
+
             // Snackbar feedback host
             SnackbarHost(
                 hostState = snackbarHostState,
@@ -563,6 +595,13 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                     .align(Alignment.BottomCenter)
                     .padding(bottom = if (state.isTerminalOpen) 250.dp else 56.dp, start = 16.dp, end = 16.dp)
             )
+
+            // Living Animated Splash Screen Overlay on cold launch
+            if (showSplash) {
+                CodeMobSplashScreen(
+                    onFinished = { showSplash = false }
+                )
+            }
         }
     }
 }
@@ -675,6 +714,13 @@ private fun ActivitySidebarContainer(
                         tag = "rail_reference",
                         onClick = { viewModel.openSidebar(SidebarSection.REFERENCE) }
                     )
+                    ActivityRailIcon(
+                        icon = Icons.Default.AutoAwesome,
+                        label = "AI Agent Chatbot",
+                        selected = state.isAiChatOpen,
+                        tag = "rail_ai_chat",
+                        onClick = { viewModel.openAiChat() }
+                    )
                     Spacer(Modifier.weight(1f))
                     ActivityRailIcon(
                         icon = Icons.Default.Settings,
@@ -719,7 +765,8 @@ private fun ActivitySidebarContainer(
                         SidebarSection.SETTINGS -> SettingsShortcutsPanel(
                             state = state,
                             onUpdateSettings = viewModel::updateSettings,
-                            onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) }
+                            onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) },
+                            onOpenAiChat = viewModel::openAiChat
                         )
                     }
                 }

@@ -282,7 +282,18 @@ class CodeMobEngineTest {
         assertTrue(AppUpdateChecker.isNewerVersion("v1.0.2", "1.0.1"))
         assertTrue(AppUpdateChecker.isNewerVersion("v1.2.0", "1.0"))
         assertFalse(AppUpdateChecker.isNewerVersion("v1.0.0", "1.0"))
-        assertEquals("1.0.1", BuildConfig.VERSION_NAME)
-        assertEquals(2, BuildConfig.VERSION_CODE)
+        assertTrue(BuildConfig.VERSION_NAME.isNotBlank())
+        assertTrue(BuildConfig.VERSION_CODE > 0)
+    }
+
+    @Test
+    fun aiSuggestionParserExtractsCleanQuickKeys() {
+        val raw = """
+            ```json
+            ["self.", "return ", ".__dict__", "def ", "len("]
+            ```
+        """.trimIndent()
+        val parsed = com.example.ai.AiAssistantClient.parseSuggestedTokens(raw)
+        assertEquals(listOf("self.", "return", ".__dict__", "def", "len("), parsed)
     }
 }

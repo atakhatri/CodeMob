@@ -7,6 +7,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.ai.ActiveCodeContext
+import com.example.ai.AiAssistantClient
+import com.example.ai.AiChatMessage
+import com.example.ai.AiConfig
+import com.example.ai.AiProvider
 import com.example.data.db.CodeMobDatabase
 import com.example.data.db.EditorSettingsEntity
 import com.example.data.db.GitBranchEntity
@@ -109,6 +114,14 @@ data class IdeUiState(
     val updateDownloadProgress: Float = 0f,
     val downloadedUpdateFile: File? = null,
     val updateError: String? = null,
+    // AI Mode (user API key: smart accessory keys + dedicated chatbot)
+    val isAiChatOpen: Boolean = false,
+    val aiMessages: List<AiChatMessage> = emptyList(),
+    val isAiChatLoading: Boolean = false,
+    val aiChatError: String? = null,
+    val aiIncludeActiveFile: Boolean = true,
+    val aiSuggestedKeys: List<String> = emptyList(),
+    val isAiSuggestingKeys: Boolean = false,
     // Snackbar status
     val statusMessage: String? = null
 ) {
@@ -132,10 +145,12 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
 
     private var diagnosticsJob: Job? = null
     private var autoSaveJob: Job? = null
+    private var aiSuggestJob: Job? = null
     private var executionJob: Job? = null
     private var pendingStdinDeferred: CompletableDeferred<String>? = null
     private var pendingStdinMaskEcho: Boolean = false
     private var terminalSeq = 1L
+    private var aiMsgSeq = 1L
 
     init {
         bootstrap()
@@ -527,6 +542,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
         if (textChanged) {
             scheduleDiagnostics()
             scheduleRealTimeAutoSave()
+            scheduleAiAccessoryKeySuggestions()
             if (_uiState.value.isFindBarOpen) updateFindQuery(_uiState.value.findQuery)
         }
     }
@@ -1152,6 +1168,173 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 updateError = null
             )
         }
+    }
+
+    // ---------------------------------------------------------
+    // User-Key AI Mode (Smart Accessory Keys + Chatbot Agent)
+    // ---------------------------------------------------------
+    private fun currentAiConfig(): AiConfig {
+        val s = _uiState.value.settings
+        val provider = AiProvider.fromId(s.aiProvider)
+        return AiConfig(
+            provider = provider,
+            apiKey = s.aiApiKey.trim(),
+            model = s.aiModel.trim().ifBlank { provider.defaultModel },
+            baseUrl = s.aiBaseUrl.trim()
+        )
+    }
+
+    fun openAiChat() {
+        _uiState.update { it.copy(isAiChatOpen = true, isSidebarOpen = false, aiChatError = null) }
+    }
+
+    fun closeAiChat() {
+        _uiState.update { it.copy(isAiChatOpen = false) }
+    }
+
+    fun toggleAiIncludeActiveFile() {
+        _uiState.update { it.copy(aiIncludeActiveFile = !it.aiIncludeActiveFile) }
+    }
+
+    fun clearAiChat() {
+        _uiState.update { it.copy(aiMessages = emptyList(), aiChatError = null) }
+    }
+
+    fun sendAiChatMessage(rawPrompt: String) {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty() || _uiState.value.isAiChatLoading) return
+        val config = currentAiConfig()
+        if (!config.isConfigured) {
+            _uiState.update { it.copy(aiChatError = "Add your API key first to chat with CodeMob AI.") }
+            return
+        }
+
+        val stateSnapshot = _uiState.value
+        val activeContext = if (stateSnapshot.aiIncludeActiveFile && stateSnapshot.activeTab != null) {
+            val tab = stateSnapshot.activeTab!!
+            val diagSummary = stateSnapshot.diagnostics.take(8)
+                .joinToString("\n") { "L${it.line}: [${it.severity}] ${it.message}" }
+            ActiveCodeContext(
+                fileName = tab.fileName,
+                languageName = stateSnapshot.activeLanguage.displayName,
+                code = tab.fieldValue.text,
+                diagnosticsSummary = diagSummary
+            )
+        } else null
+
+        val priorHistory = stateSnapshot.aiMessages
+        val userMsg = AiChatMessage(id = aiMsgSeq++, isUser = true, content = prompt)
+        _uiState.update {
+            it.copy(
+                aiMessages = it.aiMessages + userMsg,
+                isAiChatLoading = true,
+                aiChatError = null
+            )
+        }
+
+        viewModelScope.launch {
+            AiAssistantClient.sendChatMessage(
+                config = config,
+                history = priorHistory,
+                userPrompt = prompt,
+                activeCodeContext = activeContext
+            ).fold(
+                onSuccess = { reply ->
+                    val botMsg = AiChatMessage(id = aiMsgSeq++, isUser = false, content = reply)
+                    _uiState.update {
+                        it.copy(
+                            aiMessages = it.aiMessages + botMsg,
+                            isAiChatLoading = false,
+                            aiChatError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isAiChatLoading = false,
+                            aiChatError = err.message ?: "AI request failed."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun insertCodeSnippetFromAi(snippet: String) {
+        val active = _uiState.value.activeTab
+        if (active == null) {
+            postStatus("Open a file first to insert AI code")
+            return
+        }
+        val tf = active.fieldValue
+        val start = tf.selection.min.coerceIn(0, tf.text.length)
+        val end = tf.selection.max.coerceIn(start, tf.text.length)
+        val updated = tf.text.substring(0, start) + snippet + tf.text.substring(end)
+        onEditorValueChange(TextFieldValue(updated, TextRange(start + snippet.length)))
+        postStatus("Inserted AI snippet into ${active.fileName}")
+    }
+
+    private fun scheduleAiAccessoryKeySuggestions() {
+        val s = _uiState.value.settings
+        if (!s.aiModeEnabled || s.aiApiKey.isBlank()) {
+            if (_uiState.value.aiSuggestedKeys.isNotEmpty()) {
+                _uiState.update { it.copy(aiSuggestedKeys = emptyList(), isAiSuggestingKeys = false) }
+            }
+            return
+        }
+        aiSuggestJob?.cancel()
+        aiSuggestJob = viewModelScope.launch {
+            delay(1400)
+            fetchAiAccessoryKeysInternal()
+        }
+    }
+
+    fun refreshAiAccessoryKeysNow() {
+        val s = _uiState.value.settings
+        if (!s.aiModeEnabled || s.aiApiKey.isBlank()) {
+            postStatus("Enable AI Mode & enter your API key in Settings")
+            return
+        }
+        aiSuggestJob?.cancel()
+        aiSuggestJob = viewModelScope.launch {
+            fetchAiAccessoryKeysInternal()
+        }
+    }
+
+    private suspend fun fetchAiAccessoryKeysInternal() {
+        val state = _uiState.value
+        val tab = state.activeTab ?: return
+        val config = currentAiConfig()
+        if (!state.settings.aiModeEnabled || !config.isConfigured) return
+
+        val text = tab.fieldValue.text
+        val cursor = tab.fieldValue.selection.start.coerceIn(0, text.length)
+        val windowStart = (cursor - 900).coerceAtLeast(0)
+        val windowEnd = (cursor + 400).coerceAtMost(text.length)
+        val codeWindow = text.substring(windowStart, windowEnd)
+        val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)) + 1
+        val linePrefix = text.substring(lineStart, cursor)
+
+        _uiState.update { it.copy(isAiSuggestingKeys = true) }
+        AiAssistantClient.suggestAccessoryKeys(
+            config = config,
+            languageName = state.activeLanguage.displayName,
+            codeAroundCursor = codeWindow,
+            currentLinePrefix = linePrefix
+        ).fold(
+            onSuccess = { suggestions ->
+                _uiState.update {
+                    it.copy(
+                        aiSuggestedKeys = suggestions,
+                        isAiSuggestingKeys = false
+                    )
+                }
+            },
+            onFailure = {
+                _uiState.update { it.copy(isAiSuggestingKeys = false) }
+            }
+        )
     }
 
     fun clearStatusMessage() { _uiState.update { it.copy(statusMessage = null) } }

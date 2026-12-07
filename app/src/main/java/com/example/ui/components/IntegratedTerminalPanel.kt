@@ -22,9 +22,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ExpandLess
@@ -47,7 +49,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -73,6 +77,7 @@ fun IntegratedTerminalPanel(
     modifier: Modifier = Modifier
 ) {
     val syntax = LocalSyntaxColors.current
+    val clipboardManager = LocalClipboardManager.current
     val panelHeight = if (state.terminalExpanded) 410.dp else 245.dp
 
     Surface(
@@ -130,6 +135,22 @@ fun IntegratedTerminalPanel(
                         }
                     }
                     if (state.activeBottomTab == BottomPanelTab.TERMINAL) {
+                        IconButton(
+                            onClick = {
+                                val allText = state.terminalEntries.joinToString("\n") { it.text }
+                                if (allText.isNotEmpty()) {
+                                    clipboardManager.setText(AnnotatedString(allText))
+                                }
+                            },
+                            modifier = Modifier.size(34.dp).testTag("terminal_copy_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentCopy,
+                                contentDescription = "Copy Terminal Output",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                         IconButton(
                             onClick = onClearTerminal,
                             modifier = Modifier.size(34.dp).testTag("terminal_clear_button")
@@ -234,30 +255,36 @@ private fun TerminalConsoleContent(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
+        SelectionContainer(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            items(state.terminalEntries, key = { it.id }) { item ->
-                val color = when (item.kind) {
-                    TerminalLineKind.COMMAND -> syntax.terminalPrompt
-                    TerminalLineKind.STDOUT -> syntax.terminalStdout
-                    TerminalLineKind.STDERR -> syntax.terminalStderr
-                    TerminalLineKind.SUCCESS -> syntax.terminalSuccess
-                    TerminalLineKind.INFO -> syntax.terminalInfo
-                    TerminalLineKind.STDIN_ECHO -> MaterialTheme.colorScheme.secondary
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                items(state.terminalEntries, key = { it.id }) { item ->
+                    val color = when (item.kind) {
+                        TerminalLineKind.COMMAND -> syntax.terminalPrompt
+                        TerminalLineKind.STDOUT -> syntax.terminalStdout
+                        TerminalLineKind.STDERR -> syntax.terminalStderr
+                        TerminalLineKind.SUCCESS -> syntax.terminalSuccess
+                        TerminalLineKind.INFO -> syntax.terminalInfo
+                        TerminalLineKind.STDIN_ECHO -> MaterialTheme.colorScheme.secondary
+                    }
+                    Text(
+                        text = item.text,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = color,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                Text(
-                    text = item.text,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = color
-                )
             }
         }
 
