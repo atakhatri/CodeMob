@@ -9,7 +9,6 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.db.CodeMobDatabase
 import com.example.data.db.EditorSettingsEntity
-import com.example.data.db.ExtensionPackEntity
 import com.example.data.db.GitBranchEntity
 import com.example.data.db.GitCommitEntity
 import com.example.data.db.GitRemoteEntity
@@ -33,6 +32,7 @@ import com.example.terminal.TerminalLineKind
 import com.example.update.AppUpdateChecker
 import com.example.update.ReleaseUpdateInfo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,9 +41,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class SidebarSection { EXPLORER, GIT, EXTENSIONS, SETTINGS }
+enum class SidebarSection { EXPLORER, GIT, REFERENCE, SETTINGS }
 enum class BottomPanelTab { TERMINAL, PROBLEMS }
 
 data class OpenFileTab(
@@ -61,8 +62,7 @@ data class IdeUiState(
     val isReady: Boolean = false,
     val settings: EditorSettingsEntity = EditorSettingsEntity(),
     val shortcuts: List<KeyboardShortcutEntity> = emptyList(),
-    val extensions: List<ExtensionPackEntity> = emptyList(),
-    val workspaceName: String = "workspace",
+    val workspaceName: String = "Device",
     val isDeviceFolderMounted: Boolean = false,
     val isDownloadsCloneMounted: Boolean = false,
     val workspaceNodes: List<WorkspaceNode> = emptyList(),
@@ -70,7 +70,7 @@ data class IdeUiState(
     val expandedDirs: Set<String> = emptySet(),
     val openTabs: List<OpenFileTab> = emptyList(),
     val activeFilePath: String? = null,
-    val activeLanguage: LanguageProfile = LanguageRegistry.resolveLanguage("", emptyList()),
+    val activeLanguage: LanguageProfile = LanguageRegistry.resolveLanguage(""),
     val diagnostics: List<CodeDiagnostic> = emptyList(),
     val documentSymbols: List<DocumentSymbol> = emptyList(),
     val activeSymbol: DocumentSymbol? = null,
@@ -88,7 +88,7 @@ data class IdeUiState(
     val isExecuting: Boolean = false,
     val isAwaitingStdin: Boolean = false,
     val stdinPromptLabel: String = "",
-    // Git (strictly live — uninitialized until git init)
+    // Git (strictly live — uninitialized until git init or git clone)
     val isGitInitialized: Boolean = false,
     val branches: List<GitBranchEntity> = emptyList(),
     val commits: List<GitCommitEntity> = emptyList(),
@@ -116,7 +116,6 @@ data class IdeUiState(
     val currentBranch: GitBranchEntity? get() = if (!isGitInitialized) null else branches.firstOrNull { it.isCurrent } ?: branches.firstOrNull()
     val errorCount: Int get() = diagnostics.count { it.severity == DiagnosticSeverity.ERROR }
     val warningCount: Int get() = diagnostics.count { it.severity == DiagnosticSeverity.WARNING }
-    val installedExtensions: List<ExtensionPackEntity> get() = extensions.filter { it.isInstalled }
 }
 
 class CodeMobViewModel(application: Application) : AndroidViewModel(application) {
@@ -132,8 +131,10 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<IdeUiState> = _uiState.asStateFlow()
 
     private var diagnosticsJob: Job? = null
+    private var autoSaveJob: Job? = null
     private var executionJob: Job? = null
     private var pendingStdinDeferred: CompletableDeferred<String>? = null
+    private var pendingStdinMaskEcho: Boolean = false
     private var terminalSeq = 1L
 
     init {
@@ -147,27 +148,16 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             }
             if (dao.countShortcuts() == 0) {
                 dao.upsertShortcuts(LanguageRegistry.defaultShortcuts())
-            } else {
-                dao.deleteShortcut("open_docs")
             }
 
-            // Ensure core built-in extensions (including C, C++, C#) exist
-            val existingExtsCount = dao.countExtensions()
-            if (existingExtsCount == 0) {
-                dao.upsertExtensions(LanguageRegistry.defaultExtensions())
-            } else {
-                // Upsert built-in C/C++/C# packs if upgrading from v1
-                val builtIns = LanguageRegistry.defaultExtensions().filter { it.isBuiltIn }
-                dao.upsertExtensions(builtIns)
-            }
-
-            workspace.ensureInternalInitialized()
             val settings = dao.getSettingsOnce() ?: EditorSettingsEntity()
             if (settings.safTreeUri.isNotBlank()) {
-                workspace.restorePersistedDeviceFolder(settings.safTreeUri, settings.safTreeName)
+                val restored = workspace.restorePersistedDeviceFolder(settings.safTreeUri, settings.safTreeName)
+                if (!restored) {
+                    dao.upsertSettings(settings.copy(safTreeUri = "", safTreeName = ""))
+                }
             }
 
-            // Observe settings, shortcuts, extensions
             launch {
                 dao.observeSettings().collect { s ->
                     if (s != null) _uiState.update { it.copy(settings = s) }
@@ -178,33 +168,18 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.update { it.copy(shortcuts = list) }
                 }
             }
-            launch {
-                dao.observeExtensions().collect { list ->
-                    _uiState.update { state ->
-                        val activePath = state.activeFilePath ?: ""
-                        val lang = LanguageRegistry.resolveLanguage(activePath, list.filter { it.isInstalled })
-                        state.copy(extensions = list, activeLanguage = lang)
-                    }
-                    scheduleDiagnostics()
-                }
-            }
 
             refreshWorkspaceAndGit()
-            val firstExistingFile = _uiState.value.allFilePaths.firstOrNull()
-            if (firstExistingFile != null) {
-                openFile(firstExistingFile)
-            }
 
             appendTerminalLines(
                 listOf(
-                    TerminalEntry(terminalSeq++, "CodeMob Integrated Terminal — Python | JS | Java | C | C++ | C# | Git", TerminalLineKind.INFO),
-                    TerminalEntry(terminalSeq++, "Type 'git help' for full Git CLI instructions, or 'help' for shell commands.", TerminalLineKind.INFO)
+                    TerminalEntry(terminalSeq++, "CodeMob Terminal — Python | JS | Java | C | C++ | C# | Lua | SQL | Shell | Git", TerminalLineKind.INFO),
+                    TerminalEntry(terminalSeq++, "Type 'git help' for full Git CLI & GitHub sync commands, or 'help' for shell commands.", TerminalLineKind.INFO)
                 )
             )
 
             _uiState.update { it.copy(isReady = true) }
 
-            // Real-time background update check on every app startup using CODEMOB_UPDATE_URL secret
             val configuredUpdateUrl = BuildConfig.CODEMOB_UPDATE_URL.trim()
             if (configuredUpdateUrl.isNotEmpty() && configuredUpdateUrl != "MY_CODEMOB_UPDATE_URL") {
                 checkForAppUpdate(silent = true)
@@ -214,37 +189,63 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshWorkspaceAndGit() {
         viewModelScope.launch {
-            val expanded = _uiState.value.expandedDirs
-            val nodes = workspace.listFlatTree(expanded)
-            val allFiles = workspace.listAllFiles()
-            val gitInit = gitEngine.isInitialized()
-            val branches = if (gitInit) gitEngine.getBranches() else emptyList()
-            val commits = if (gitInit) gitEngine.getCommits() else emptyList()
-            val remotes = if (gitInit) gitEngine.getRemotes() else emptyList()
-            val gitStatus = if (gitInit) gitEngine.computeWorkingTreeStatus() else emptyList()
+            runCatching {
+                val expanded = _uiState.value.expandedDirs
+                val nodes = workspace.listFlatTree(expanded)
+                val allFiles = workspace.listAllFiles()
+                val gitInit = gitEngine.isInitialized()
+                val branches = if (gitInit) gitEngine.getBranches() else emptyList()
+                val commits = if (gitInit) gitEngine.getCommits() else emptyList()
+                val remotes = if (gitInit) gitEngine.getRemotes() else emptyList()
+                val gitStatus = if (gitInit) gitEngine.computeWorkingTreeStatus() else emptyList()
 
-            _uiState.update {
-                it.copy(
-                    workspaceName = workspace.workspaceDisplayName,
-                    isDeviceFolderMounted = workspace.isDeviceFolderMounted,
-                    isDownloadsCloneMounted = workspace.isDownloadsCloneMounted,
-                    workspaceNodes = nodes,
-                    allFilePaths = allFiles,
-                    isGitInitialized = gitInit,
-                    branches = branches,
-                    commits = commits,
-                    remotes = remotes,
-                    gitChanges = gitStatus
-                )
+                _uiState.update {
+                    it.copy(
+                        workspaceName = workspace.workspaceDisplayName,
+                        isDeviceFolderMounted = workspace.isDeviceFolderMounted,
+                        isDownloadsCloneMounted = workspace.isDownloadsCloneMounted,
+                        workspaceNodes = nodes,
+                        allFilePaths = allFiles,
+                        isGitInitialized = gitInit,
+                        branches = branches,
+                        commits = commits,
+                        remotes = remotes,
+                        gitChanges = gitStatus
+                    )
+                }
             }
         }
     }
 
+    /**
+     * Immediately writes all modified open editor tabs to real device storage so Git CLI
+     * commands (`git status`, `git add .`, `git commit`, `git push`, `git sync`) and the
+     * Source Control Changes list always reflect live edits in real time.
+     */
+    private suspend fun flushDirtyTabsToDisk(): Boolean {
+        val dirtyTabs = _uiState.value.openTabs.filter { it.isDirty }
+        if (dirtyTabs.isEmpty()) return false
+        for (tab in dirtyTabs) {
+            runCatching { workspace.writeFile(tab.relativePath, tab.fieldValue.text) }
+        }
+        val flushedMap = dirtyTabs.associate { it.relativePath to it.fieldValue.text }
+        _uiState.update { s ->
+            s.copy(
+                openTabs = s.openTabs.map { tab ->
+                    val written = flushedMap[tab.relativePath]
+                    if (written != null) tab.copy(savedContent = written) else tab
+                }
+            )
+        }
+        return true
+    }
+
     // ---------------------------------------------------------
-    // Real Device Files & Folders (SAF)
+    // Direct Device Storage (SAF Folders, Opened Files, Newly Created Files)
     // ---------------------------------------------------------
     fun onDeviceFolderPicked(treeUri: Uri) {
         viewModelScope.launch {
+            flushDirtyTabsToDisk()
             workspace.mountDeviceFolder(treeUri).fold(
                 onSuccess = { folderName ->
                     updateSettings { it.copy(safTreeUri = treeUri.toString(), safTreeName = folderName) }
@@ -259,7 +260,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                     refreshWorkspaceAndGit()
                     postStatus("Opened device folder: $folderName")
                     appendTerminalLines(
-                        listOf(TerminalEntry(terminalSeq++, "Mounted real device folder: $folderName", TerminalLineKind.SUCCESS))
+                        listOf(TerminalEntry(terminalSeq++, "Mounted device folder: $folderName", TerminalLineKind.SUCCESS))
                     )
                 },
                 onFailure = { postStatus("Could not open folder: ${it.message}") }
@@ -273,27 +274,48 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 onSuccess = { key ->
                     refreshWorkspaceAndGit()
                     openFile(key, closeSidebar = true)
-                    postStatus("Opened device file: ${key.substringAfterLast('/')}")
+                    postStatus("Opened ${key.substringAfterLast('/')}")
                 },
                 onFailure = { postStatus("Could not open file: ${it.message}") }
             )
         }
     }
 
-    fun switchToInternalWorkspace() {
+    fun onDeviceFileCreated(fileUri: Uri) {
         viewModelScope.launch {
-            workspace.unmountDeviceFolder()
+            workspace.registerExternalFile(fileUri, initialContent = "").fold(
+                onSuccess = { key ->
+                    val ext = key.substringAfterLast('.', "").lowercase()
+                    val template = LanguageRegistry.templateForExtension(ext)
+                    if (template.isNotEmpty()) {
+                        workspace.writeFile(key, template)
+                    }
+                    refreshWorkspaceAndGit()
+                    openFile(key, closeSidebar = true)
+                    postStatus("Created ${key.substringAfterLast('/')} on device")
+                },
+                onFailure = { postStatus("Could not create file: ${it.message}") }
+            )
+        }
+    }
+
+    fun closeMountedFolder() {
+        viewModelScope.launch {
+            flushDirtyTabsToDisk()
+            workspace.closeMountedFolder()
             updateSettings { it.copy(safTreeUri = "", safTreeName = "") }
-            _uiState.update {
-                it.copy(
-                    openTabs = emptyList(),
-                    activeFilePath = null,
+            _uiState.update { state ->
+                val remainingDeviceTabs = state.openTabs.filter { it.relativePath.startsWith("@device/") }
+                val nextActive = remainingDeviceTabs.lastOrNull()?.relativePath
+                state.copy(
+                    openTabs = remainingDeviceTabs,
+                    activeFilePath = nextActive,
                     expandedDirs = emptySet(),
                     terminalCwd = ""
                 )
             }
             refreshWorkspaceAndGit()
-            postStatus("Switched to internal workspace")
+            postStatus("Closed folder")
         }
     }
 
@@ -307,14 +329,14 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 activateTab(relativePath, closeSidebar)
                 return@launch
             }
-            val content = workspace.readFile(relativePath)
+            val content = runCatching { workspace.readFile(relativePath) }.getOrDefault("")
             val newTab = OpenFileTab(
                 relativePath = relativePath,
                 fieldValue = TextFieldValue(content, TextRange(0)),
                 savedContent = content
             )
             _uiState.update { state ->
-                val lang = LanguageRegistry.resolveLanguage(relativePath, state.installedExtensions)
+                val lang = LanguageRegistry.resolveLanguage(relativePath)
                 val symbols = LanguageRegistry.extractSymbols(content, lang.runtimeEngineId)
                 state.copy(
                     openTabs = state.openTabs + newTab,
@@ -333,7 +355,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
 
     fun activateTab(relativePath: String, closeSidebar: Boolean = false) {
         val tab = _uiState.value.openTabs.firstOrNull { it.relativePath == relativePath } ?: return
-        val lang = LanguageRegistry.resolveLanguage(relativePath, _uiState.value.installedExtensions)
+        val lang = LanguageRegistry.resolveLanguage(relativePath)
         val symbols = LanguageRegistry.extractSymbols(tab.fieldValue.text, lang.runtimeEngineId)
         val (line, col) = computeLineCol(tab.fieldValue.text, tab.fieldValue.selection.start)
         _uiState.update {
@@ -351,22 +373,25 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeTab(relativePath: String) {
-        _uiState.update { state ->
-            val remaining = state.openTabs.filterNot { it.relativePath == relativePath }
-            val nextActive = if (state.activeFilePath == relativePath) remaining.lastOrNull()?.relativePath else state.activeFilePath
-            val nextTab = remaining.firstOrNull { it.relativePath == nextActive }
-            val lang = LanguageRegistry.resolveLanguage(nextActive ?: "", state.installedExtensions)
-            val symbols = nextTab?.let { LanguageRegistry.extractSymbols(it.fieldValue.text, lang.runtimeEngineId) } ?: emptyList()
-            state.copy(
-                openTabs = remaining,
-                activeFilePath = nextActive,
-                activeLanguage = lang,
-                documentSymbols = symbols,
-                activeSymbol = symbols.firstOrNull(),
-                diagnostics = if (nextTab == null) emptyList() else state.diagnostics
-            )
+        viewModelScope.launch {
+            flushDirtyTabsToDisk()
+            _uiState.update { state ->
+                val remaining = state.openTabs.filterNot { it.relativePath == relativePath }
+                val nextActive = if (state.activeFilePath == relativePath) remaining.lastOrNull()?.relativePath else state.activeFilePath
+                val nextTab = remaining.firstOrNull { it.relativePath == nextActive }
+                val lang = LanguageRegistry.resolveLanguage(nextActive ?: "")
+                val symbols = nextTab?.let { LanguageRegistry.extractSymbols(it.fieldValue.text, lang.runtimeEngineId) } ?: emptyList()
+                state.copy(
+                    openTabs = remaining,
+                    activeFilePath = nextActive,
+                    activeLanguage = lang,
+                    documentSymbols = symbols,
+                    activeSymbol = symbols.firstOrNull(),
+                    diagnostics = if (nextTab == null) emptyList() else state.diagnostics
+                )
+            }
+            scheduleDiagnostics(immediate = true)
         }
-        scheduleDiagnostics(immediate = true)
     }
 
     fun toggleDirectory(relativePath: String) {
@@ -380,11 +405,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     fun createNewFile(relativePath: String, initialContent: String? = null) {
         viewModelScope.launch {
             val ext = relativePath.substringAfterLast('.', "").lowercase()
-            val template = initialContent ?: _uiState.value.extensions
-                .firstOrNull { pack ->
-                    pack.fileExtensionsCsv.split(',').map { it.trim().lowercase() }.contains(ext)
-                }?.snippetTemplate ?: ""
-
+            val template = initialContent ?: LanguageRegistry.templateForExtension(ext)
             workspace.createFile(relativePath, template).fold(
                 onSuccess = { created ->
                     val parent = created.substringBeforeLast('/', "")
@@ -421,6 +442,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
 
     fun renameNode(oldPath: String, newName: String) {
         viewModelScope.launch {
+            flushDirtyTabsToDisk()
             workspace.renameNode(oldPath, newName).fold(
                 onSuccess = { newPath ->
                     _uiState.update { state ->
@@ -447,7 +469,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                         .map { it.relativePath }
                     toClose.forEach { closeTab(it) }
                     refreshWorkspaceAndGit()
-                    postStatus("Deleted $relativePath")
+                    postStatus("Deleted ${relativePath.removePrefix("@device/")}")
                 },
                 onFailure = { postStatus(it.message ?: "Delete failed") }
             )
@@ -455,7 +477,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------------------------------------------------------
-    // Editor Operations
+    // Editor Operations (with real-time debounced auto-save for live Git tracking)
     // ---------------------------------------------------------
     fun onEditorValueChange(incoming: TextFieldValue) {
         val state = _uiState.value
@@ -504,7 +526,18 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
         }
         if (textChanged) {
             scheduleDiagnostics()
+            scheduleRealTimeAutoSave()
             if (_uiState.value.isFindBarOpen) updateFindQuery(_uiState.value.findQuery)
+        }
+    }
+
+    private fun scheduleRealTimeAutoSave() {
+        autoSaveJob?.cancel()
+        autoSaveJob = viewModelScope.launch {
+            delay(650)
+            if (flushDirtyTabsToDisk() && _uiState.value.isGitInitialized) {
+                refreshWorkspaceAndGit()
+            }
         }
     }
 
@@ -543,6 +576,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         scheduleDiagnostics(immediate = true)
+        scheduleRealTimeAutoSave()
     }
 
     fun redo() {
@@ -564,6 +598,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         scheduleDiagnostics(immediate = true)
+        scheduleRealTimeAutoSave()
     }
 
     fun insertQuickToken(token: String) {
@@ -700,7 +735,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------------------------------------------------------
-    // Live Diagnostics & Interactive In-Terminal Execution
+    // Live Diagnostics & Non-Blocking Interactive Terminal Execution
     // ---------------------------------------------------------
     private fun scheduleDiagnostics(immediate: Boolean = false) {
         diagnosticsJob?.cancel()
@@ -723,6 +758,38 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
         postStatus(if (results.isEmpty()) "No syntax issues in ${tab.fileName}" else "${results.size} issue(s) found")
     }
 
+    /**
+     * Pure suspending terminal input prompt — NEVER blocks the Main UI thread!
+     */
+    private suspend fun promptTerminalInput(prompt: String, maskEcho: Boolean = false): String {
+        if (prompt.isNotEmpty()) {
+            appendTerminalLines(listOf(TerminalEntry(terminalSeq++, prompt, TerminalLineKind.STDOUT)))
+        }
+        val deferred = CompletableDeferred<String>()
+        pendingStdinDeferred = deferred
+        pendingStdinMaskEcho = maskEcho
+        _uiState.update {
+            it.copy(
+                isTerminalOpen = true,
+                activeBottomTab = BottomPanelTab.TERMINAL,
+                isAwaitingStdin = true,
+                stdinPromptLabel = prompt.trim().take(28)
+            )
+        }
+        return try {
+            deferred.await()
+        } catch (_: Exception) {
+            ""
+        } finally {
+            pendingStdinDeferred = null
+            pendingStdinMaskEcho = false
+            _uiState.update { it.copy(isAwaitingStdin = false, stdinPromptLabel = "") }
+        }
+    }
+
+    /**
+     * Interactive IO for synchronous language interpreters (always called from Dispatchers.IO).
+     */
     private fun createInteractiveIO(): BufferedExecutionIO {
         return BufferedExecutionIO(
             stdoutSink = { line ->
@@ -732,28 +799,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 appendTerminalLines(listOf(TerminalEntry(terminalSeq++, line, TerminalLineKind.STDERR)))
             },
             interactiveReader = { prompt ->
-                if (!prompt.isNullOrEmpty()) {
-                    appendTerminalLines(listOf(TerminalEntry(terminalSeq++, prompt, TerminalLineKind.STDOUT)))
-                }
-                val deferred = CompletableDeferred<String>()
-                pendingStdinDeferred = deferred
-                _uiState.update {
-                    it.copy(
-                        isTerminalOpen = true,
-                        activeBottomTab = BottomPanelTab.TERMINAL,
-                        isAwaitingStdin = true,
-                        stdinPromptLabel = prompt?.trim()?.take(28).orEmpty()
-                    )
-                }
-                val response = try {
-                    runBlocking { deferred.await() }
-                } catch (_: Exception) {
-                    ""
-                } finally {
-                    pendingStdinDeferred = null
-                    _uiState.update { it.copy(isAwaitingStdin = false, stdinPromptLabel = "") }
-                }
-                response
+                runBlocking { promptTerminalInput(prompt.orEmpty(), maskEcho = false) }
             }
         )
     }
@@ -761,7 +807,8 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     fun submitTerminalInput(rawInput: String) {
         val waiting = pendingStdinDeferred
         if (_uiState.value.isAwaitingStdin && waiting != null) {
-            appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "> $rawInput", TerminalLineKind.STDIN_ECHO)))
+            val display = if (pendingStdinMaskEcho && rawInput.isNotEmpty()) "> ••••••••" else "> $rawInput"
+            appendTerminalLines(listOf(TerminalEntry(terminalSeq++, display, TerminalLineKind.STDIN_ECHO)))
             waiting.complete(rawInput)
         } else {
             runTerminalCommand(rawInput)
@@ -771,9 +818,10 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     fun stopRunningProcess() {
         pendingStdinDeferred?.cancel()
         pendingStdinDeferred = null
+        pendingStdinMaskEcho = false
         executionJob?.cancel()
         executionJob = null
-        _uiState.update { it.copy(isExecuting = false, isAwaitingStdin = false, stdinPromptLabel = "") }
+        _uiState.update { it.copy(isExecuting = false, isGitNetworkBusy = false, isAwaitingStdin = false, stdinPromptLabel = "") }
         appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "^C Process terminated by user", TerminalLineKind.STDERR)))
     }
 
@@ -783,41 +831,37 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
         stopIfRunningSilently()
 
         executionJob = viewModelScope.launch {
-            workspace.writeFile(tab.relativePath, tab.fieldValue.text)
+            flushDirtyTabsToDisk()
             _uiState.update { s ->
                 s.copy(
                     isExecuting = true,
                     isTerminalOpen = true,
-                    activeBottomTab = BottomPanelTab.TERMINAL,
-                    openTabs = s.openTabs.map {
-                        if (it.relativePath == tab.relativePath) it.copy(savedContent = tab.fieldValue.text) else it
-                    }
+                    activeBottomTab = BottomPanelTab.TERMINAL
                 )
             }
-            appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "▶ Running ${tab.relativePath}", TerminalLineKind.COMMAND)))
+            appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "▶ Running ${tab.fileName}", TerminalLineKind.COMMAND)))
 
             try {
                 if (state.activeLanguage.runtimeEngineId == "shell") {
                     val outcome = terminalProcessor.runCommand(
                         rawInput = "sh ${tab.relativePath}",
                         cwd = state.terminalCwd,
-                        installedExtensions = state.installedExtensions,
-                        allExtensions = state.extensions,
                         gitAuthor = state.settings.gitUserName,
                         gitToken = state.settings.gitAuthToken,
+                        onLiveOutput = { entry -> appendTerminalLines(listOf(entry.copy(id = terminalSeq++))) },
+                        promptTerminalInput = ::promptTerminalInput,
                         interactiveIoFactory = ::createInteractiveIO
                     )
-                    appendTerminalLines(outcome.entries.drop(1))
                     if (outcome.workspaceMutated || outcome.gitMutated) refreshWorkspaceAndGit()
                 } else {
                     val io = createInteractiveIO()
-                    val result = executionEngine.execute(
-                        filePath = tab.relativePath,
-                        code = tab.fieldValue.text,
-                        io = io,
-                        installedExtensions = state.installedExtensions,
-                        allExtensions = state.extensions
-                    )
+                    val result = withContext(Dispatchers.IO) {
+                        executionEngine.execute(
+                            filePath = tab.relativePath,
+                            code = tab.fieldValue.text,
+                            io = io
+                        )
+                    }
                     val kind = if (result.exitCode == 0) TerminalLineKind.SUCCESS else TerminalLineKind.STDERR
                     appendTerminalLines(
                         listOf(
@@ -829,6 +873,8 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                         )
                     )
                 }
+            } catch (e: Exception) {
+                appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "Execution error: ${e.message}", TerminalLineKind.STDERR)))
             } finally {
                 _uiState.update { it.copy(isExecuting = false, isAwaitingStdin = false, stdinPromptLabel = "") }
                 refreshWorkspaceAndGit()
@@ -839,6 +885,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     private fun stopIfRunningSilently() {
         pendingStdinDeferred?.cancel()
         pendingStdinDeferred = null
+        pendingStdinMaskEcho = false
         executionJob?.cancel()
         executionJob = null
     }
@@ -849,23 +896,33 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     fun clearTerminal() { _uiState.update { it.copy(terminalEntries = emptyList()) } }
 
     fun runTerminalCommand(rawCommand: String) {
-        val state = _uiState.value
+        if (rawCommand.isBlank()) return
+        val isGitCmd = rawCommand.trim().startsWith("git", ignoreCase = true)
         executionJob = viewModelScope.launch {
-            _uiState.update { it.copy(isExecuting = true) }
+            // Always flush live editor edits before running terminal / git commands!
+            flushDirtyTabsToDisk()
+            val state = _uiState.value
+            _uiState.update {
+                it.copy(
+                    isExecuting = true,
+                    isGitNetworkBusy = isGitCmd,
+                    isTerminalOpen = true,
+                    activeBottomTab = BottomPanelTab.TERMINAL
+                )
+            }
             try {
                 val outcome = terminalProcessor.runCommand(
                     rawInput = rawCommand,
                     cwd = state.terminalCwd,
-                    installedExtensions = state.installedExtensions,
-                    allExtensions = state.extensions,
                     gitAuthor = state.settings.gitUserName,
                     gitToken = state.settings.gitAuthToken,
+                    onLiveOutput = { entry -> appendTerminalLines(listOf(entry.copy(id = terminalSeq++))) },
+                    promptTerminalInput = ::promptTerminalInput,
                     interactiveIoFactory = ::createInteractiveIO
                 )
                 if (outcome.clearRequested) {
                     _uiState.update { it.copy(terminalEntries = emptyList()) }
                 } else {
-                    appendTerminalLines(outcome.entries)
                     _uiState.update { it.copy(terminalCwd = outcome.newWorkingDir) }
                 }
                 if (outcome.updatedGitAuthor != null) {
@@ -873,6 +930,9 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 }
                 if (outcome.updatedGitToken != null) {
                     updateSettings { it.copy(gitAuthToken = outcome.updatedGitToken) }
+                }
+                if (outcome.clearGitToken) {
+                    updateSettings { it.copy(gitAuthToken = "") }
                 }
                 if (outcome.workspaceSwitched) {
                     updateSettings {
@@ -895,22 +955,25 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                     reloadOpenTabsFromDisk()
                     refreshWorkspaceAndGit()
                 }
+            } catch (e: Exception) {
+                appendTerminalLines(listOf(TerminalEntry(terminalSeq++, "Terminal error: ${e.message}", TerminalLineKind.STDERR)))
             } finally {
-                _uiState.update { it.copy(isExecuting = false, isAwaitingStdin = false) }
+                _uiState.update { it.copy(isExecuting = false, isGitNetworkBusy = false, isAwaitingStdin = false, stdinPromptLabel = "") }
             }
         }
     }
 
     private fun appendTerminalLines(entries: List<TerminalEntry>) {
         if (entries.isEmpty()) return
-        _uiState.update { s -> s.copy(terminalEntries = (s.terminalEntries + entries).takeLast(350)) }
+        _uiState.update { s -> s.copy(terminalEntries = (s.terminalEntries + entries).takeLast(400)) }
     }
 
     private suspend fun reloadOpenTabsFromDisk() {
         val refreshed = _uiState.value.openTabs.mapNotNull { tab ->
             if (workspace.fileExists(tab.relativePath)) {
-                val disk = workspace.readFile(tab.relativePath)
-                tab.copy(fieldValue = TextFieldValue(disk, TextRange(0)), savedContent = disk)
+                val disk = runCatching { workspace.readFile(tab.relativePath) }.getOrDefault(tab.savedContent)
+                val safeCursor = tab.fieldValue.selection.start.coerceIn(0, disk.length)
+                tab.copy(fieldValue = TextFieldValue(disk, TextRange(safeCursor)), savedContent = disk)
             } else null
         }
         val activeStillValid = refreshed.any { it.relativePath == _uiState.value.activeFilePath }
@@ -920,11 +983,16 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------------------------------------------------------
-    // Sidebar, Settings & Shortcuts
+    // Sidebar, Settings & Hardware Shortcuts
     // ---------------------------------------------------------
     fun openSidebar(section: SidebarSection? = null) {
         _uiState.update { it.copy(isSidebarOpen = true, activeSidebarSection = section ?: it.activeSidebarSection) }
-        if (section == SidebarSection.GIT) refreshWorkspaceAndGit()
+        if (section == SidebarSection.GIT || section == SidebarSection.EXPLORER) {
+            viewModelScope.launch {
+                flushDirtyTabsToDisk()
+                refreshWorkspaceAndGit()
+            }
+        }
     }
 
     fun closeSidebar() { _uiState.update { it.copy(isSidebarOpen = false) } }
@@ -946,22 +1014,6 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             dao.upsertSettings(updated)
             scheduleDiagnostics(immediate = true)
-        }
-    }
-
-    fun updateShortcut(actionId: String, modifier: String, key: String) {
-        val current = _uiState.value.shortcuts.firstOrNull { it.actionId == actionId } ?: return
-        val updated = current.copy(modifier = modifier, key = key.uppercase())
-        viewModelScope.launch {
-            dao.upsertShortcut(updated)
-            postStatus("Shortcut updated to $modifier+${updated.key}")
-        }
-    }
-
-    fun resetDefaultShortcuts() {
-        viewModelScope.launch {
-            dao.upsertShortcuts(LanguageRegistry.defaultShortcuts())
-            postStatus("Shortcuts restored to defaults")
         }
     }
 
@@ -987,10 +1039,14 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     // ---------------------------------------------------------
     fun discardFileChanges(path: String) {
         viewModelScope.launch {
-            gitEngine.discardFileChanges(path)
-            reloadOpenTabsFromDisk()
-            refreshWorkspaceAndGit()
-            postStatus("Reverted ${path.substringAfterLast('/')}")
+            gitEngine.discardFileChanges(path).fold(
+                onSuccess = {
+                    reloadOpenTabsFromDisk()
+                    refreshWorkspaceAndGit()
+                    postStatus("Reverted ${path.substringAfterLast('/')}")
+                },
+                onFailure = { postStatus(it.message ?: "Revert failed") }
+            )
         }
     }
 
@@ -1009,8 +1065,13 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
 
     fun openFileDiff(relativePath: String) {
         viewModelScope.launch {
-            val diff = gitEngine.getFileDiff(relativePath)
-            _uiState.update { it.copy(activeDiffPath = relativePath, activeDiffLines = diff) }
+            flushDirtyTabsToDisk()
+            runCatching { gitEngine.getFileDiff(relativePath) }.fold(
+                onSuccess = { diff ->
+                    _uiState.update { it.copy(activeDiffPath = relativePath, activeDiffLines = diff) }
+                },
+                onFailure = { postStatus("Could not load diff: ${it.message}") }
+            )
         }
     }
 
@@ -1019,73 +1080,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------------------------------------------------------
-    // Extensions
-    // ---------------------------------------------------------
-    fun setExtensionInstalled(ext: ExtensionPackEntity, install: Boolean) {
-        if (ext.isBuiltIn && !install) {
-            postStatus("${ext.name} is a core built-in runtime")
-            return
-        }
-        viewModelScope.launch {
-            dao.setExtensionInstalled(ext.id, install)
-            postStatus(if (install) "Installed ${ext.name} v${ext.version}" else "Removed ${ext.name}")
-        }
-    }
-
-    fun createSampleForExtension(ext: ExtensionPackEntity) {
-        val firstExt = ext.fileExtensionsCsv.split(',').firstOrNull()?.trim()?.ifEmpty { "txt" } ?: "txt"
-        createNewFile("$firstExt/demo_${System.currentTimeMillis() % 1000}.$firstExt", ext.snippetTemplate)
-    }
-
-    fun createCustomLanguagePack(
-        name: String,
-        extension: String,
-        keywordsCsv: String,
-        lineComment: String,
-        runtimeEngineId: String,
-        template: String
-    ) {
-        val cleanName = name.trim()
-        val cleanExt = extension.trim().trimStart('.').lowercase()
-        if (cleanName.isEmpty() || cleanExt.isEmpty()) {
-            postStatus("Provide a language name and file extension")
-            return
-        }
-        val entity = ExtensionPackEntity(
-            id = "custom_${cleanExt}_${System.currentTimeMillis() % 10000}",
-            name = cleanName,
-            version = "1.0.0",
-            author = _uiState.value.settings.gitUserName.ifBlank { "Custom" },
-            category = "Custom",
-            description = "Custom language definition for .$cleanExt files.",
-            fileExtensionsCsv = cleanExt,
-            runtimeEngineId = runtimeEngineId,
-            keywordsCsv = keywordsCsv,
-            lineComment = lineComment.ifBlank { "//" },
-            blockCommentStart = "/*",
-            blockCommentEnd = "*/",
-            snippetTemplate = template.ifBlank { "$lineComment $cleanName file\n" },
-            isInstalled = true,
-            isBuiltIn = false,
-            isCustom = true,
-            sizeKb = 16
-        )
-        viewModelScope.launch {
-            dao.upsertExtension(entity)
-            postStatus("Created custom language pack '$cleanName'")
-        }
-    }
-
-    fun deleteCustomExtension(ext: ExtensionPackEntity) {
-        if (!ext.isCustom) return
-        viewModelScope.launch {
-            dao.deleteCustomExtension(ext.id)
-            postStatus("Removed custom pack '${ext.name}'")
-        }
-    }
-
-    // ---------------------------------------------------------
-    // Real-time GitHub Releases Update Checker
+    // Real-time GitHub Releases Update Checker (via CODEMOB_UPDATE_URL secret)
     // ---------------------------------------------------------
     fun checkForAppUpdate(silent: Boolean = false) {
         val url = BuildConfig.CODEMOB_UPDATE_URL.trim()

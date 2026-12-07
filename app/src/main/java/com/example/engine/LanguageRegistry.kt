@@ -16,6 +16,23 @@ data class LanguageProfile(
     val isRunnable: Boolean
 )
 
+data class BuiltInCapability(
+    val id: String,
+    val name: String,
+    val version: String,
+    val extensions: List<String>,
+    val runtimeEngineId: String,
+    val cliCommand: String,
+    val summary: String,
+    val keywords: Set<String>,
+    val lineComment: String,
+    val blockCommentStart: String,
+    val blockCommentEnd: String,
+    val snippetTemplate: String
+) {
+    val isRunnable: Boolean get() = runtimeEngineId != "syntax_only"
+}
+
 data class DocumentSymbol(
     val name: String,
     val kind: String,
@@ -28,7 +45,6 @@ object LanguageRegistry {
         KeyboardShortcutEntity("run_file", "Run Active File", "Execution", "Ctrl", "R"),
         KeyboardShortcutEntity("check_errors", "Check Syntax & Diagnostics", "Execution", "Ctrl+Shift", "D"),
         KeyboardShortcutEntity("save_file", "Save File", "File", "Ctrl", "S"),
-        KeyboardShortcutEntity("new_file", "New File", "File", "Ctrl", "N"),
         KeyboardShortcutEntity("toggle_terminal", "Toggle Integrated Terminal", "View", "Ctrl", "`"),
         KeyboardShortcutEntity("toggle_sidebar", "Toggle Sidebar Drawer", "View", "Ctrl", "B"),
         KeyboardShortcutEntity("toggle_zen", "Toggle Zen Mode", "View", "Ctrl", "K"),
@@ -40,288 +56,225 @@ object LanguageRegistry {
         KeyboardShortcutEntity("open_git", "Open Git Source Control", "Git", "Ctrl+Shift", "G")
     )
 
-    fun defaultExtensions(): List<ExtensionPackEntity> = listOf(
-        ExtensionPackEntity(
-            id = "ext_python",
-            name = "Python 3 Core Runtime",
-            version = "3.12.0",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt Python 3 interpreter with functions, lists, dicts, f-strings, interactive input(), math, and diagnostics.",
-            fileExtensionsCsv = "py,pyw",
+    val builtInLanguages: List<BuiltInCapability> = listOf(
+        BuiltInCapability(
+            id = "lang_python",
+            name = "Python 3",
+            version = "3.12",
+            extensions = listOf("py", "pyw"),
             runtimeEngineId = "python",
-            keywordsCsv = "def,class,return,if,elif,else,for,while,in,not,and,or,True,False,None,import,from,as,try,except,finally,raise,pass,break,continue,with,lambda,yield,global,assert,del,is",
+            cliCommand = "python <file.py>",
+            summary = "Full OOP classes, inheritance, comprehensions, lambdas, f-strings, interactive input(), math, collections, and live syntax checking.",
+            keywords = "def,class,return,if,elif,else,for,while,in,not,and,or,True,False,None,import,from,as,try,except,finally,raise,pass,break,continue,with,lambda,yield,global,assert,del,is".split(',').toSet(),
             lineComment = "#",
             blockCommentStart = "",
             blockCommentEnd = "",
-            snippetTemplate = "# Python 3 Script\nname = input(\"Name: \")\nprint(f\"Hello, {name}!\")\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 340
+            snippetTemplate = "# Python 3 Script\nname = input(\"Name: \")\nprint(f\"Hello, {name}!\")\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_javascript",
-            name = "JavaScript ES6+ Engine",
-            version = "20.11.0",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt JavaScript interpreter supporting ES6+ arrow functions, arrays, objects, template literals, and prompt().",
-            fileExtensionsCsv = "js,mjs,jsx",
+        BuiltInCapability(
+            id = "lang_javascript",
+            name = "JavaScript (ES6+)",
+            version = "ES2023",
+            extensions = listOf("js", "mjs", "jsx"),
             runtimeEngineId = "javascript",
-            keywordsCsv = "const,let,var,function,return,if,else,for,while,do,switch,case,default,break,continue,try,catch,finally,throw,new,this,class,extends,super,import,export,from,true,false,null,undefined,typeof,instanceof,in,of,async,await",
+            cliCommand = "node <file.js>",
+            summary = "ES6+ arrow functions, arrays, objects, template literals, classes, interactive prompt(), and live diagnostics.",
+            keywords = "const,let,var,function,return,if,else,for,while,do,switch,case,default,break,continue,try,catch,finally,throw,new,this,class,extends,super,import,export,from,true,false,null,undefined,typeof,instanceof,in,of,async,await".split(',').toSet(),
             lineComment = "//",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "// JavaScript File\nconst greet = (name) => `Hello, \${name}!`;\nconsole.log(greet(\"CodeMob\"));\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 310
+            snippetTemplate = "// JavaScript File\nconst greet = (name) => `Hello, \${name}!`;\nconsole.log(greet(\"CodeMob\"));\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_java",
-            name = "Java SE Compiler & Runner",
-            version = "21.0.2",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt Java syntax checker and runner with System.out, interactive Scanner, arrays, and static recursion.",
-            fileExtensionsCsv = "java",
+        BuiltInCapability(
+            id = "lang_java",
+            name = "Java",
+            version = "SE 21",
+            extensions = listOf("java"),
             runtimeEngineId = "java",
-            keywordsCsv = "public,private,protected,class,interface,extends,implements,static,final,void,int,long,double,float,boolean,char,byte,short,var,String,new,return,if,else,for,while,do,switch,case,default,break,continue,try,catch,finally,throw,throws,import,package,this,super,true,false,null",
+            cliCommand = "java <Main.java>",
+            summary = "Inbuilt Java runner with classes, static methods, recursion, arrays, System.out, and interactive Scanner input.",
+            keywords = "public,private,protected,class,interface,extends,implements,static,final,void,int,long,double,float,boolean,char,byte,short,var,String,new,return,if,else,for,while,do,switch,case,default,break,continue,try,catch,finally,throw,throws,import,package,this,super,true,false,null".split(',').toSet(),
             lineComment = "//",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello from Java!\");\n    }\n}\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 390
+            snippetTemplate = "public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello from Java!\");\n    }\n}\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_c",
-            name = "C99 Compiler & Runner",
-            version = "99.4.0",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt C99 runtime supporting printf, interactive scanf, typed variables, arrays, loops, and recursive functions.",
-            fileExtensionsCsv = "c,h",
+        BuiltInCapability(
+            id = "lang_c",
+            name = "C",
+            version = "C99",
+            extensions = listOf("c", "h"),
             runtimeEngineId = "c_lang",
-            keywordsCsv = "int,double,float,char,void,long,short,unsigned,signed,const,static,return,if,else,for,while,do,switch,case,default,break,continue,struct,typedef,sizeof,enum,include,define,NULL",
+            cliCommand = "gcc <file.c>",
+            summary = "Inbuilt C99 runner supporting printf, interactive scanf, typed variables, arrays, loops, and recursive functions.",
+            keywords = "int,double,float,char,void,long,short,unsigned,signed,const,static,return,if,else,for,while,do,switch,case,default,break,continue,struct,typedef,sizeof,enum,include,define,NULL".split(',').toSet(),
             lineComment = "//",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "#include <stdio.h>\n\nint main() {\n    int n = 5;\n    printf(\"Value = %d\\n\", n * n);\n    return 0;\n}\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 260
+            snippetTemplate = "#include <stdio.h>\n\nint main() {\n    int n = 5;\n    printf(\"Value = %d\\n\", n * n);\n    return 0;\n}\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_cpp",
-            name = "C++17 Compiler & Runner",
-            version = "17.2.0",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt C++17 runtime supporting iostream cout/cin, string, vector, auto, functions, loops, and recursion.",
-            fileExtensionsCsv = "cpp,cc,cxx,hpp",
+        BuiltInCapability(
+            id = "lang_cpp",
+            name = "C++",
+            version = "C++17",
+            extensions = listOf("cpp", "cc", "cxx", "hpp"),
             runtimeEngineId = "cpp_lang",
-            keywordsCsv = "int,double,float,char,bool,void,long,short,auto,const,static,class,struct,public,private,protected,namespace,using,std,cout,cin,endl,string,vector,return,if,else,for,while,do,switch,case,default,break,continue,new,delete,nullptr,true,false,template,typename,include",
+            cliCommand = "g++ <file.cpp>",
+            summary = "Inbuilt C++17 runner with iostream cout/cin, string, vector, auto, functions, loops, and recursion.",
+            keywords = "int,double,float,char,bool,void,long,short,auto,const,static,class,struct,public,private,protected,namespace,using,std,cout,cin,endl,string,vector,return,if,else,for,while,do,switch,case,default,break,continue,new,delete,nullptr,true,false,template,typename,include".split(',').toSet(),
             lineComment = "//",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "#include <iostream>\nusing namespace std;\n\nint main() {\n    cout << \"Hello from C++!\" << endl;\n    return 0;\n}\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 290
+            snippetTemplate = "#include <iostream>\nusing namespace std;\n\nint main() {\n    cout << \"Hello from C++!\" << endl;\n    return 0;\n}\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_csharp",
-            name = "C# 12 (.NET) Runtime",
-            version = "12.0.0",
-            author = "CodeMob Core",
-            category = "Runtime",
-            description = "Inbuilt C# runner with Console.WriteLine/ReadLine, interpolated strings, classes, Main(), static methods, and loops.",
-            fileExtensionsCsv = "cs",
+        BuiltInCapability(
+            id = "lang_csharp",
+            name = "C#",
+            version = ".NET 12",
+            extensions = listOf("cs"),
             runtimeEngineId = "csharp_lang",
-            keywordsCsv = "using,namespace,class,struct,interface,public,private,protected,internal,static,readonly,const,void,int,long,double,float,decimal,bool,char,string,var,new,return,if,else,for,foreach,in,while,do,switch,case,default,break,continue,try,catch,finally,throw,true,false,null,async,await,Console",
+            cliCommand = "dotnet <Program.cs>",
+            summary = "Inbuilt C# runner with Console.WriteLine/ReadLine, string interpolation, classes, Main(), and loops.",
+            keywords = "using,namespace,class,struct,interface,public,private,protected,internal,static,readonly,const,void,int,long,double,float,decimal,bool,char,string,var,new,return,if,else,for,foreach,in,while,do,switch,case,default,break,continue,try,catch,finally,throw,true,false,null,async,await,Console".split(',').toSet(),
             lineComment = "//",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "using System;\n\nclass Program {\n    static void Main(string[] args) {\n        Console.WriteLine(\"Hello from C#!\");\n    }\n}\n",
-            isInstalled = true,
-            isBuiltIn = true,
-            sizeKb = 310
+            snippetTemplate = "using System;\n\nclass Program {\n    static void Main(string[] args) {\n        Console.WriteLine(\"Hello from C#!\");\n    }\n}\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_lua",
-            name = "Lua 5.4 Scripting Runtime",
-            version = "5.4.6",
-            author = "CodeMob Runtimes",
-            category = "Runtime",
-            description = "Lightweight embeddable Lua interpreter for scripting, loops, functions, and game logic prototyping.",
-            fileExtensionsCsv = "lua",
+        BuiltInCapability(
+            id = "lang_lua",
+            name = "Lua",
+            version = "5.4",
+            extensions = listOf("lua"),
             runtimeEngineId = "lua",
-            keywordsCsv = "local,function,end,if,then,elseif,else,for,while,do,repeat,until,return,break,and,or,not,true,false,nil,in",
+            cliCommand = "lua <script.lua>",
+            summary = "Embedded Lua 5.4 scripting runtime for functions, loops, math, and quick logic prototyping.",
+            keywords = "local,function,end,if,then,elseif,else,for,while,do,repeat,until,return,break,and,or,not,true,false,nil,in".split(',').toSet(),
             lineComment = "--",
             blockCommentStart = "--[[",
             blockCommentEnd = "]]",
-            snippetTemplate = "-- Lua 5.4 Script\nlocal function square(x)\n    return x * x\nend\n\nfor i = 1, 5 do\n    print(\"square(\" .. i .. \") = \" .. square(i))\nend\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 185
+            snippetTemplate = "-- Lua 5.4 Script\nprint(\"Hello from Lua!\")\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_sql",
-            name = "SQLite Query Engine",
-            version = "3.45.0",
-            author = "CodeMob Runtimes",
-            category = "Runtime",
-            description = "Execute real SQL statements against an in-memory SQLite engine and view formatted ASCII tables in the terminal.",
-            fileExtensionsCsv = "sql",
+        BuiltInCapability(
+            id = "lang_sql",
+            name = "SQL (SQLite)",
+            version = "3.45",
+            extensions = listOf("sql"),
             runtimeEngineId = "sql",
-            keywordsCsv = "SELECT,FROM,WHERE,INSERT,INTO,VALUES,CREATE,TABLE,UPDATE,SET,DELETE,DROP,ALTER,JOIN,LEFT,INNER,ON,GROUP,BY,ORDER,ASC,DESC,LIMIT,AS,AND,OR,NOT,NULL,PRIMARY,KEY,INTEGER,TEXT,REAL,DISTINCT,COUNT,SUM,AVG",
+            cliCommand = "sql <query.sql>",
+            summary = "In-memory SQLite engine for executing CREATE, INSERT, SELECT, JOIN, and aggregate queries as formatted tables.",
+            keywords = "SELECT,FROM,WHERE,INSERT,INTO,VALUES,CREATE,TABLE,UPDATE,SET,DELETE,DROP,ALTER,JOIN,LEFT,INNER,ON,GROUP,BY,ORDER,ASC,DESC,LIMIT,AS,AND,OR,NOT,NULL,PRIMARY,KEY,INTEGER,TEXT,REAL,DISTINCT,COUNT,SUM,AVG".split(',').toSet(),
             lineComment = "--",
             blockCommentStart = "/*",
             blockCommentEnd = "*/",
-            snippetTemplate = "-- In-Memory SQLite Query\nCREATE TABLE languages (id INTEGER PRIMARY KEY, name TEXT, year INTEGER);\nINSERT INTO languages VALUES (1, 'C', 1972), (2, 'C++', 1985), (3, 'C#', 2000);\nSELECT name, year FROM languages ORDER BY year ASC;\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 160
+            snippetTemplate = "-- SQLite Query\nSELECT 'Hello SQL' AS greeting;\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_shell",
-            name = "Shell / Bash Script Runner",
-            version = "2.1.0",
-            author = "CodeMob Tools",
-            category = "Runtime",
-            description = "Run .sh scripts directly inside the CodeMob workspace with echo, file commands, and git automation.",
-            fileExtensionsCsv = "sh,bash",
+        BuiltInCapability(
+            id = "lang_shell",
+            name = "Shell / Bash",
+            version = "POSIX",
+            extensions = listOf("sh", "bash"),
             runtimeEngineId = "shell",
-            keywordsCsv = "echo,if,then,else,fi,for,in,do,done,while,export,local,function,return,ls,cd,pwd,cat,mkdir,touch,rm,git",
+            cliCommand = "sh <script.sh>",
+            summary = "Executes .sh scripts directly inside the CodeMob terminal with file ops, runners, and Git commands.",
+            keywords = "echo,if,then,else,fi,for,in,do,done,while,export,local,function,return,ls,cd,pwd,cat,mkdir,touch,rm,git".split(',').toSet(),
             lineComment = "#",
             blockCommentStart = "",
             blockCommentEnd = "",
-            snippetTemplate = "#!/bin/sh\necho \"Workspace listing:\"\nls\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 95
+            snippetTemplate = "#!/bin/sh\necho \"Hello from Shell!\"\nls\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_json",
-            name = "JSON Validator & Prettifier",
-            version = "1.2.0",
-            author = "CodeMob Tools",
-            category = "Linter & Tools",
-            description = "Real-time JSON syntax checking, key counting, and one-tap pretty printing in the terminal.",
-            fileExtensionsCsv = "json",
+        BuiltInCapability(
+            id = "lang_json",
+            name = "JSON",
+            version = "RFC 8259",
+            extensions = listOf("json"),
             runtimeEngineId = "json",
-            keywordsCsv = "true,false,null",
+            cliCommand = "Run button",
+            summary = "Real-time JSON syntax validation, key counting, and one-tap pretty formatting.",
+            keywords = setOf("true", "false", "null"),
             lineComment = "",
             blockCommentStart = "",
             blockCommentEnd = "",
-            snippetTemplate = "{\n  \"name\": \"codemob-project\",\n  \"version\": \"1.0.0\"\n}\n",
-            isInstalled = true,
-            isBuiltIn = false,
-            sizeKb = 64
+            snippetTemplate = "{\n  \"name\": \"project\",\n  \"version\": \"1.0.0\"\n}\n"
         ),
-        ExtensionPackEntity(
-            id = "ext_kotlin_pack",
-            name = "Kotlin Syntax & Snippets",
-            version = "2.1.0",
-            author = "CodeMob Languages",
-            category = "Language Pack",
-            description = "Syntax highlighting, symbol outline, and starter templates for Kotlin (.kt, .kts) files.",
-            fileExtensionsCsv = "kt,kts",
-            runtimeEngineId = "syntax_only",
-            keywordsCsv = "fun,val,var,class,data,sealed,object,interface,enum,return,if,else,when,for,while,in,is,as,package,import,override,private,public,internal,suspend,companion,try,catch,finally,throw,true,false,null",
-            lineComment = "//",
-            blockCommentStart = "/*",
-            blockCommentEnd = "*/",
-            snippetTemplate = "data class Point(val x: Int, val y: Int)\n\nfun main() {\n    println(Point(3, 4))\n}\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 78
-        ),
-        ExtensionPackEntity(
-            id = "ext_rust_pack",
-            name = "Rust Language Pack",
-            version = "1.82.0",
-            author = "CodeMob Languages",
-            category = "Language Pack",
-            description = "Syntax highlighting, bracket diagnostics, and idiomatic Rust (.rs) templates.",
-            fileExtensionsCsv = "rs",
-            runtimeEngineId = "syntax_only",
-            keywordsCsv = "fn,let,mut,const,struct,enum,impl,trait,pub,use,mod,match,if,else,for,while,loop,in,return,break,continue,where,async,await,move,ref,self,Self,true,false,Some,None,Ok,Err",
-            lineComment = "//",
-            blockCommentStart = "/*",
-            blockCommentEnd = "*/",
-            snippetTemplate = "fn main() {\n    println!(\"Hello from Rust!\");\n}\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 82
-        ),
-        ExtensionPackEntity(
-            id = "ext_go_pack",
-            name = "Go Language Pack",
-            version = "1.23.0",
-            author = "CodeMob Languages",
-            category = "Language Pack",
-            description = "Syntax highlighting, function outline, and Go (.go) project snippets.",
-            fileExtensionsCsv = "go",
-            runtimeEngineId = "syntax_only",
-            keywordsCsv = "package,import,func,var,const,type,struct,interface,map,chan,go,defer,return,if,else,for,range,switch,case,default,break,continue,select,true,false,nil",
-            lineComment = "//",
-            blockCommentStart = "/*",
-            blockCommentEnd = "*/",
-            snippetTemplate = "package main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello from Go!\")\n}\n",
-            isInstalled = false,
-            isBuiltIn = false,
-            sizeKb = 74
-        ),
-        ExtensionPackEntity(
-            id = "ext_markdown",
-            name = "Markdown Studio Pack",
-            version = "1.1.0",
-            author = "CodeMob Tools",
-            category = "Linter & Tools",
-            description = "Highlighting and outline summary for Markdown (.md) files.",
-            fileExtensionsCsv = "md,markdown",
+        BuiltInCapability(
+            id = "lang_markdown",
+            name = "Markdown",
+            version = "GFM",
+            extensions = listOf("md", "markdown"),
             runtimeEngineId = "markdown",
-            keywordsCsv = "TODO,NOTE,TIP,WARNING,IMPORTANT",
+            cliCommand = "Run button",
+            summary = "Syntax highlighting, heading symbol outline, and document word/heading inspection.",
+            keywords = setOf("TODO", "NOTE", "TIP", "WARNING", "IMPORTANT"),
             lineComment = "",
             blockCommentStart = "<!--",
             blockCommentEnd = "-->",
-            snippetTemplate = "# Project Notes\n\n- Built with CodeMob\n",
-            isInstalled = true,
-            isBuiltIn = false,
-            sizeKb = 52
+            snippetTemplate = "# Notes\n\n- Built with CodeMob\n"
+        ),
+        BuiltInCapability(
+            id = "lang_kotlin",
+            name = "Kotlin",
+            version = "2.1",
+            extensions = listOf("kt", "kts"),
+            runtimeEngineId = "syntax_only",
+            cliCommand = "Syntax + Outline",
+            summary = "Syntax highlighting, live bracket diagnostics, and class/function symbol navigation.",
+            keywords = "fun,val,var,class,data,sealed,object,interface,enum,return,if,else,when,for,while,in,is,as,package,import,override,private,public,internal,suspend,companion,try,catch,finally,throw,true,false,null".split(',').toSet(),
+            lineComment = "//",
+            blockCommentStart = "/*",
+            blockCommentEnd = "*/",
+            snippetTemplate = "fun main() {\n    println(\"Hello from Kotlin!\")\n}\n"
+        ),
+        BuiltInCapability(
+            id = "lang_rust",
+            name = "Rust",
+            version = "1.82",
+            extensions = listOf("rs"),
+            runtimeEngineId = "syntax_only",
+            cliCommand = "Syntax + Outline",
+            summary = "Syntax highlighting, bracket checking, and fn/struct outline navigation for Rust.",
+            keywords = "fn,let,mut,const,struct,enum,impl,trait,pub,use,mod,match,if,else,for,while,loop,in,return,break,continue,where,async,await,move,ref,self,Self,true,false,Some,None,Ok,Err".split(',').toSet(),
+            lineComment = "//",
+            blockCommentStart = "/*",
+            blockCommentEnd = "*/",
+            snippetTemplate = "fn main() {\n    println!(\"Hello from Rust!\");\n}\n"
+        ),
+        BuiltInCapability(
+            id = "lang_go",
+            name = "Go",
+            version = "1.23",
+            extensions = listOf("go"),
+            runtimeEngineId = "syntax_only",
+            cliCommand = "Syntax + Outline",
+            summary = "Syntax highlighting, live bracket diagnostics, and function outline for Go files.",
+            keywords = "package,import,func,var,const,type,struct,interface,map,chan,go,defer,return,if,else,for,range,switch,case,default,break,continue,select,true,false,nil".split(',').toSet(),
+            lineComment = "//",
+            blockCommentStart = "/*",
+            blockCommentEnd = "*/",
+            snippetTemplate = "package main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello from Go!\")\n}\n"
         )
     )
 
-    fun resolveLanguage(filePath: String, installedExtensions: List<ExtensionPackEntity>): LanguageProfile {
+    fun templateForExtension(ext: String): String {
+        val clean = ext.trim().trimStart('.').lowercase()
+        return builtInLanguages.firstOrNull { clean in it.extensions }?.snippetTemplate.orEmpty()
+    }
+
+    fun resolveLanguage(filePath: String, installedExtensions: List<ExtensionPackEntity> = emptyList()): LanguageProfile {
         val ext = filePath.substringAfterLast('.', "").lowercase()
-        val match = installedExtensions.firstOrNull { pack ->
-            pack.isInstalled && pack.fileExtensionsCsv
-                .split(',')
-                .map { it.trim().lowercase() }
-                .contains(ext)
-        }
+        val match = builtInLanguages.firstOrNull { ext in it.extensions }
         if (match != null) {
             return LanguageProfile(
                 id = match.id,
-                displayName = match.name
-                    .removeSuffix(" Core Runtime")
-                    .removeSuffix(" Engine")
-                    .removeSuffix(" Compiler & Runner")
-                    .removeSuffix(" Scripting Runtime")
-                    .removeSuffix(" (.NET) Runtime")
-                    .removeSuffix(" Language Pack")
-                    .removeSuffix(" Pack"),
+                displayName = match.name,
                 runtimeEngineId = match.runtimeEngineId,
-                extensions = match.fileExtensionsCsv.split(',').map { it.trim().lowercase() }.toSet(),
-                keywords = match.keywordsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet(),
+                extensions = match.extensions.toSet(),
+                keywords = match.keywords,
                 lineComment = match.lineComment,
                 blockCommentStart = match.blockCommentStart,
                 blockCommentEnd = match.blockCommentEnd,
                 accentHex = accentColorForExtension(ext),
-                isRunnable = match.runtimeEngineId != "syntax_only"
+                isRunnable = match.isRunnable
             )
         }
         return LanguageProfile(

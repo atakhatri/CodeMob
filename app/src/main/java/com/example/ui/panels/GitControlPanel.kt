@@ -134,7 +134,43 @@ fun GitControlPanel(
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        if (!state.isGitInitialized) {
+        if (!state.isDeviceFolderMounted) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AccountTree,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "No Device Folder Open",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Open a folder on your device in Explorer or clone a GitHub repository in the terminal to track changes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(14.dp))
+                TerminalGitHintCard(
+                    commands = listOf(
+                        "git clone https://github.com/user/repo",
+                        "git help"
+                    )
+                )
+            }
+        } else if (!state.isGitInitialized) {
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -158,7 +194,7 @@ fun GitControlPanel(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Changes appear here once this workspace is initialized in the terminal.",
+                    text = "Changes appear here once this folder is initialized in the terminal.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -220,7 +256,10 @@ fun GitControlPanel(
                     )
                 }
 
-                items(state.gitChanges, key = { it.relativePath }) { item ->
+                items(
+                    items = state.gitChanges,
+                    key = { "${if (it.isStaged) "S" else "U"}:${it.relativePath}" }
+                ) { item ->
                     GitChangeRevertRow(
                         item = item,
                         onOpenDiff = { onOpenDiff(item.relativePath) },

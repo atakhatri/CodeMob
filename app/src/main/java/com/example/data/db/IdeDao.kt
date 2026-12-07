@@ -108,6 +108,9 @@ interface IdeDao {
     @Query("SELECT * FROM git_commits WHERE workspaceKey = :workspaceKey ORDER BY timestamp DESC")
     suspend fun getAllCommitsOnce(workspaceKey: String): List<GitCommitEntity>
 
+    @Query("SELECT * FROM git_commits WHERE workspaceKey = :workspaceKey AND branchName = :branchName ORDER BY timestamp DESC")
+    suspend fun getCommitsForBranchOnce(workspaceKey: String, branchName: String): List<GitCommitEntity>
+
     @Query("SELECT * FROM git_commits WHERE id = :id LIMIT 1")
     suspend fun getCommitById(id: String): GitCommitEntity?
 

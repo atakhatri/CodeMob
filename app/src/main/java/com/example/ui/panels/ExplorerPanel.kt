@@ -20,12 +20,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
@@ -69,14 +69,15 @@ fun ExplorerPanel(
     state: IdeUiState,
     onOpenFile: (String) -> Unit,
     onToggleDir: (String) -> Unit,
-    onCreateFile: (String) -> Unit,
-    onCreateFolder: (String) -> Unit,
+    onCreateFileInFolder: (String) -> Unit,
+    onCreateFolderInFolder: (String) -> Unit,
     onRenameNode: (String, String) -> Unit,
     onDeleteNode: (String) -> Unit,
     onRefresh: () -> Unit,
     onOpenDeviceFolder: () -> Unit,
     onOpenDeviceFile: () -> Unit,
-    onSwitchToInternalWorkspace: () -> Unit
+    onCreateDeviceFile: () -> Unit,
+    onCloseMountedFolder: () -> Unit
 ) {
     val syntax = LocalSyntaxColors.current
     var searchQuery by remember { mutableStateOf("") }
@@ -97,7 +98,7 @@ fun ExplorerPanel(
                 .filter { it.lowercase().contains(q) }
                 .map { rel ->
                     WorkspaceNode(
-                        name = rel,
+                        name = rel.removePrefix("@device/"),
                         relativePath = rel,
                         isDirectory = false,
                         depth = 0,
@@ -125,36 +126,42 @@ fun ExplorerPanel(
             Row {
                 IconButton(
                     onClick = {
-                        dialogMode = "file"
-                        dialogTargetPrefix = ""
-                        dialogInput = ""
+                        if (state.isDeviceFolderMounted) {
+                            dialogMode = "file"
+                            dialogTargetPrefix = ""
+                            dialogInput = ""
+                        } else {
+                            onCreateDeviceFile()
+                        }
                     },
                     modifier = Modifier.size(36.dp).testTag("explorer_new_file_button")
                 ) {
                     Icon(Icons.Default.NoteAdd, "New File", modifier = Modifier.size(18.dp))
                 }
-                IconButton(
-                    onClick = {
-                        dialogMode = "folder"
-                        dialogTargetPrefix = ""
-                        dialogInput = ""
-                    },
-                    modifier = Modifier.size(36.dp).testTag("explorer_new_folder_button")
-                ) {
-                    Icon(Icons.Default.CreateNewFolder, "New Folder", modifier = Modifier.size(18.dp))
+                if (state.isDeviceFolderMounted) {
+                    IconButton(
+                        onClick = {
+                            dialogMode = "folder"
+                            dialogTargetPrefix = ""
+                            dialogInput = ""
+                        },
+                        modifier = Modifier.size(36.dp).testTag("explorer_new_folder_button")
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, "New Folder", modifier = Modifier.size(18.dp))
+                    }
                 }
                 IconButton(onClick = onRefresh, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Default.Refresh, "Refresh Workspace", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Refresh, "Refresh", modifier = Modifier.size(18.dp))
                 }
             }
         }
 
-        // Real Device Storage Actions (SAF Open Folder & Open File)
+        // Direct Device Storage Actions (Open Folder, Open File, New File on Device)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
@@ -165,7 +172,7 @@ fun ExplorerPanel(
                     .testTag("explorer_open_device_folder")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
@@ -173,11 +180,11 @@ fun ExplorerPanel(
                         Icons.Default.FolderOpen,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
-                        "Open Folder",
+                        "Folder",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -194,7 +201,7 @@ fun ExplorerPanel(
                     .testTag("explorer_open_device_file")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
@@ -202,9 +209,9 @@ fun ExplorerPanel(
                         Icons.AutoMirrored.Filled.InsertDriveFile,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text(
                         "Open File",
                         fontSize = 11.sp,
@@ -214,55 +221,83 @@ fun ExplorerPanel(
                     )
                 }
             }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onCreateDeviceFile)
+                    .testTag("explorer_create_device_file")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        Icons.Default.Add,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        "New File",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                }
+            }
         }
 
-        // Active Workspace Source Banner
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = if (state.isDeviceFolderMounted) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            Row(
+        // Active Device Folder Banner
+        if (state.isDeviceFolderMounted) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
-                Icon(
-                    imageVector = if (state.isDeviceFolderMounted) Icons.Default.PhoneAndroid else Icons.Default.Home,
-                    contentDescription = null,
-                    tint = if (state.isDeviceFolderMounted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = when {
-                        state.isDownloadsCloneMounted -> "Downloads/CodeMob/${state.workspaceName}"
-                        state.isDeviceFolderMounted -> "Device: ${state.workspaceName}"
-                        else -> "Workspace: ${state.workspaceName}"
-                    },
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.isDeviceFolderMounted) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PhoneAndroid,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Internal",
+                        text = if (state.isDownloadsCloneMounted) {
+                            "Downloads/CodeMob/${state.workspaceName}"
+                        } else {
+                            "Device: ${state.workspaceName}"
+                        },
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Close",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.error,
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
-                            .clickable(onClick = onSwitchToInternalWorkspace)
+                            .clickable(onClick = onCloseMountedFolder)
                             .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("switch_internal_workspace_button")
+                            .testTag("close_mounted_folder_button")
                     )
                 }
             }
@@ -284,7 +319,7 @@ fun ExplorerPanel(
         Spacer(Modifier.height(4.dp))
         HorizontalDivider(thickness = 1.dp, color = syntax.hairline)
 
-        // Workspace Tree
+        // Device File Tree
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -300,7 +335,11 @@ fun ExplorerPanel(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (searchQuery.isBlank()) "Folder is empty. Create a file or open another device folder." else "No matching files.",
+                            text = when {
+                                searchQuery.isNotBlank() -> "No matching files."
+                                state.isDeviceFolderMounted -> "This folder is empty. Tap + to create a file or folder."
+                                else -> "No device folder open. Tap Folder, Open File, New File, or run 'git clone <url>' in Terminal."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -429,7 +468,7 @@ fun ExplorerPanel(
                                     }
                                 )
                             }
-                            val isExternalFile = node.relativePath.startsWith("@external/")
+                            val isExternalFile = node.relativePath.startsWith("@device/")
                             if (!isExternalFile) {
                                 DropdownMenuItem(
                                     text = { Text("Rename") },
@@ -457,7 +496,7 @@ fun ExplorerPanel(
         }
     }
 
-    // Create / Rename Dialog
+    // Create / Rename Dialog (inside mounted device folder)
     if (dialogMode != null) {
         val title = when (dialogMode) {
             "file" -> if (dialogTargetPrefix.isEmpty()) "New File" else "New File in $dialogTargetPrefix"
@@ -465,7 +504,7 @@ fun ExplorerPanel(
             else -> "Rename Item"
         }
         val placeholder = when (dialogMode) {
-            "file" -> "e.g., main.cpp, app.cs, or script.py"
+            "file" -> "e.g., main.py, app.cpp, Main.java"
             "folder" -> "e.g., src or modules"
             else -> "New name"
         }
@@ -487,8 +526,8 @@ fun ExplorerPanel(
                         val trimmed = dialogInput.trim()
                         if (trimmed.isNotEmpty()) {
                             when (dialogMode) {
-                                "file" -> onCreateFile(dialogTargetPrefix + trimmed)
-                                "folder" -> onCreateFolder(dialogTargetPrefix + trimmed)
+                                "file" -> onCreateFileInFolder(dialogTargetPrefix + trimmed)
+                                "folder" -> onCreateFolderInFolder(dialogTargetPrefix + trimmed)
                                 "rename" -> onRenameNode(dialogTargetPrefix, trimmed)
                             }
                         }

@@ -22,31 +22,39 @@ data class WorkspaceNode(
     val extension: String = ""
 )
 
+/**
+ * Direct device storage workspace manager (no hidden internal sandbox workspace).
+ * Users work directly with:
+ * - Real device folders opened via Android Storage Access Framework (OpenDocumentTree)
+ * - Real device files opened or newly created via SAF (OpenDocument / CreateDocument)
+ * - Cloned GitHub repositories saved persistently under device Download/CodeMob/<repo>/
+ */
 class WorkspaceFileManager(private val context: Context) {
 
-    val internalRootDir: File = File(context.filesDir, "codemob_workspace")
-
     private var mountedTreeUri: Uri? = null
-    private var mountedTreeName: String = "workspace"
+    private var mountedTreeName: String = ""
     private var mountedLocalDir: File? = null
     private var mountedLocalRepoName: String? = null
 
     private val safDocIdCache = mutableMapOf<String, String>()
-    private val externalFileUris = mutableMapOf<String, Uri>()
+    private val externalFileUris = linkedMapOf<String, Uri>()
 
-    val isDeviceFolderMounted: Boolean get() = mountedTreeUri != null || mountedLocalDir != null
+    val hasMountedDirectory: Boolean get() = mountedTreeUri != null || mountedLocalDir != null
+    val isDeviceFolderMounted: Boolean get() = hasMountedDirectory
     val isDownloadsCloneMounted: Boolean get() = mountedLocalDir != null
+
     val workspaceDisplayName: String
         get() = when {
-            mountedTreeUri != null -> mountedTreeName
+            mountedTreeUri != null -> mountedTreeName.ifBlank { "Device Folder" }
             mountedLocalRepoName != null -> mountedLocalRepoName!!
-            else -> "workspace"
+            else -> "Device"
         }
+
     val workspaceKey: String
         get() = when {
             mountedTreeUri != null -> mountedTreeUri.toString()
             mountedLocalDir != null -> "local:${mountedLocalDir!!.absolutePath}"
-            else -> "internal"
+            else -> ""
         }
 
     val persistedWorkspaceUri: String
@@ -55,17 +63,6 @@ class WorkspaceFileManager(private val context: Context) {
             mountedLocalDir != null -> "local:${mountedLocalDir!!.absolutePath}"
             else -> ""
         }
-
-    private fun activeLocalRoot(): File = mountedLocalDir ?: internalRootDir
-
-    suspend fun ensureInternalInitialized(): Boolean = withContext(Dispatchers.IO) {
-        if (!internalRootDir.exists()) {
-            internalRootDir.mkdirs()
-            true
-        } else {
-            false
-        }
-    }
 
     /**
      * Mounts a dedicated persistent folder under the device's Downloads storage for a cloned repository
@@ -124,7 +121,7 @@ class WorkspaceFileManager(private val context: Context) {
             try {
                 context.contentResolver.takePersistableUriPermission(treeUri, flags)
             } catch (_: SecurityException) {
-                // Best effort; transient permission still works for current session
+                // Transient permission still valid for active session
             }
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
@@ -141,15 +138,15 @@ class WorkspaceFileManager(private val context: Context) {
         }
     }
 
-    fun unmountDeviceFolder() {
+    fun closeMountedFolder() {
         mountedTreeUri = null
-        mountedTreeName = "workspace"
+        mountedTreeName = ""
         mountedLocalDir = null
         mountedLocalRepoName = null
         safDocIdCache.clear()
     }
 
-    suspend fun registerExternalFile(fileUri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun registerExternalFile(fileUri: Uri, initialContent: String? = null): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             try {
@@ -157,9 +154,12 @@ class WorkspaceFileManager(private val context: Context) {
             } catch (_: SecurityException) {
                 // Transient permission still valid
             }
-            val name = queryDisplayName(fileUri).ifBlank { "device_file.txt" }
-            val key = "@external/$name"
+            val name = queryDisplayName(fileUri).ifBlank { "untitled.txt" }
+            val key = "@device/$name"
             externalFileUris[key] = fileUri
+            if (initialContent != null) {
+                context.contentResolver.openOutputStream(fileUri, "wt")?.bufferedWriter()?.use { it.write(initialContent) }
+            }
             key
         }
     }
@@ -223,20 +223,45 @@ class WorkspaceFileManager(private val context: Context) {
                 resolver.update(targetUri, done, null, null)
             }
         } catch (_: Exception) {
-            // Keep app-specific Downloads copy authoritative if MediaStore write is restricted by device policy
+            // App-specific Downloads directory remains authoritative if MediaStore write is restricted
+        }
+    }
+
+    private fun deleteFromPublicDownloads(repoName: String, relativePath: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val cleanRel = relativePath.trim().trimStart('/')
+        if (cleanRel.isEmpty()) return
+        val subDir = cleanRel.substringBeforeLast('/', "")
+        val fileName = cleanRel.substringAfterLast('/')
+        val relMediaPath = buildString {
+            append(Environment.DIRECTORY_DOWNLOADS)
+            append("/CodeMob/")
+            append(repoName)
+            if (subDir.isNotEmpty()) {
+                append("/")
+                append(subDir)
+            }
+            append("/")
+        }
+        try {
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?"
+            context.contentResolver.delete(collection, selection, arrayOf(relMediaPath, fileName))
+        } catch (_: Exception) {
+            // Best-effort cleanup
         }
     }
 
     // ---------------------------------------------------------
-    // Local Path Safety
+    // Mounted Cloned Repo Path Safety
     // ---------------------------------------------------------
     private fun resolveLocalSafe(relativePath: String): File {
-        val root = activeLocalRoot()
+        val root = mountedLocalDir ?: error("No device folder is open.")
         val cleaned = relativePath.trim().trimStart('/')
         val target = File(root, cleaned).canonicalFile
         val canonicalRoot = root.canonicalFile
         require(target.path == canonicalRoot.path || target.path.startsWith(canonicalRoot.path + File.separator)) {
-            "Invalid path outside workspace: $relativePath"
+            "Invalid path outside folder: $relativePath"
         }
         return target
     }
@@ -282,7 +307,7 @@ class WorkspaceFileManager(private val context: Context) {
                 }
             }
         } catch (_: Exception) {
-            // Permission or folder read failure returns empty list gracefully
+            // Permission or read error returns empty gracefully
         }
         return result.sortedWith(compareByDescending<SafEntry> { it.isDirectory }.thenBy { it.name.lowercase() })
     }
@@ -338,11 +363,12 @@ class WorkspaceFileManager(private val context: Context) {
     }
 
     // ---------------------------------------------------------
-    // Unified Public Workspace API (SAF + Downloads Clone + Local + External)
+    // Unified Device Storage API (SAF Folder + Downloads Clone + Individual Device Files)
     // ---------------------------------------------------------
     suspend fun listFlatTree(expandedDirs: Set<String>): List<WorkspaceNode> = withContext(Dispatchers.IO) {
         val result = mutableListOf<WorkspaceNode>()
         val treeUri = mountedTreeUri
+        val localRoot = mountedLocalDir
         if (treeUri != null) {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             safDocIdCache[""] = rootDocId
@@ -368,8 +394,7 @@ class WorkspaceFileManager(private val context: Context) {
                 }
             }
             walkSaf(rootDocId, "", 0)
-        } else {
-            val root = activeLocalRoot()
+        } else if (localRoot != null && localRoot.exists()) {
             fun walkLocal(dir: File, prefix: String, depth: Int) {
                 val children = dir.listFiles()?.sortedWith(
                     compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
@@ -392,14 +417,14 @@ class WorkspaceFileManager(private val context: Context) {
                     }
                 }
             }
-            if (root.exists()) walkLocal(root, "", 0)
+            walkLocal(localRoot, "", 0)
         }
 
         for (extKey in externalFileUris.keys.sorted()) {
             val fileName = extKey.substringAfterLast('/')
             result.add(
                 WorkspaceNode(
-                    name = "$fileName (Device)",
+                    name = fileName,
                     relativePath = extKey,
                     isDirectory = false,
                     depth = 0,
@@ -413,6 +438,7 @@ class WorkspaceFileManager(private val context: Context) {
     suspend fun listAllFiles(): List<String> = withContext(Dispatchers.IO) {
         val files = mutableListOf<String>()
         val treeUri = mountedTreeUri
+        val localRoot = mountedLocalDir
         if (treeUri != null) {
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             fun walkSaf(parentDocId: String, prefix: String, depth: Int) {
@@ -426,8 +452,7 @@ class WorkspaceFileManager(private val context: Context) {
                 }
             }
             walkSaf(rootDocId, "", 0)
-        } else {
-            val root = activeLocalRoot()
+        } else if (localRoot != null && localRoot.exists()) {
             fun walkLocal(dir: File, prefix: String) {
                 val children = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: return
                 for (child in children) {
@@ -437,13 +462,15 @@ class WorkspaceFileManager(private val context: Context) {
                     else files.add(rel)
                 }
             }
-            if (root.exists()) walkLocal(root, "")
+            walkLocal(localRoot, "")
         }
-        files.sorted()
+        files.addAll(externalFileUris.keys)
+        files.distinct().sorted()
     }
 
     suspend fun listDirectory(relativeDir: String): List<WorkspaceNode> = withContext(Dispatchers.IO) {
         val treeUri = mountedTreeUri
+        val localRoot = mountedLocalDir
         if (treeUri != null) {
             val docId = resolveSafDocId(relativeDir) ?: return@withContext emptyList()
             listSafChildren(treeUri, docId)
@@ -459,8 +486,8 @@ class WorkspaceFileManager(private val context: Context) {
                         extension = if (child.isDirectory) "" else child.name.substringAfterLast('.', "").lowercase()
                     )
                 }
-        } else {
-            val dir = if (relativeDir.isBlank()) activeLocalRoot() else resolveLocalSafe(relativeDir)
+        } else if (localRoot != null) {
+            val dir = if (relativeDir.isBlank()) localRoot else resolveLocalSafe(relativeDir)
             if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
             dir.listFiles()
                 ?.filter { it.name != ".git" && !it.name.startsWith(".codemob") }
@@ -476,6 +503,11 @@ class WorkspaceFileManager(private val context: Context) {
                         extension = if (child.isFile) child.extension.lowercase() else ""
                     )
                 } ?: emptyList()
+        } else {
+            externalFileUris.keys.sorted().map { extKey ->
+                val name = extKey.substringAfterLast('/')
+                WorkspaceNode(name, extKey, isDirectory = false, depth = 0, extension = name.substringAfterLast('.', "").lowercase())
+            }
         }
     }
 
@@ -488,18 +520,20 @@ class WorkspaceFileManager(private val context: Context) {
             val docId = resolveSafDocId(relativePath) ?: return@withContext ""
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
             context.contentResolver.openInputStream(docUri)?.bufferedReader()?.use { it.readText() } ?: ""
-        } else {
+        } else if (mountedLocalDir != null) {
             val file = resolveLocalSafe(relativePath)
             if (file.exists() && file.isFile) file.readText() else ""
+        } else {
+            ""
         }
     }
 
     suspend fun fileExists(relativePath: String): Boolean = withContext(Dispatchers.IO) {
         if (externalFileUris.containsKey(relativePath)) return@withContext true
-        if (mountedTreeUri != null) {
-            resolveSafDocId(relativePath) != null
-        } else {
-            resolveLocalSafe(relativePath).exists()
+        when {
+            mountedTreeUri != null -> resolveSafDocId(relativePath) != null
+            mountedLocalDir != null -> resolveLocalSafe(relativePath).exists()
+            else -> false
         }
     }
 
@@ -524,13 +558,14 @@ class WorkspaceFileManager(private val context: Context) {
                 created
             }
             context.contentResolver.openOutputStream(targetUri, "wt")?.bufferedWriter()?.use { it.write(content) }
-        } else {
+        } else if (mountedLocalDir != null) {
             writeLocalSync(relativePath, content)
         }
     }
 
     suspend fun createFile(relativePath: String, initialContent: String = ""): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            require(hasMountedDirectory) { "No device folder open. Open a folder first or tap 'New File' to create one on device." }
             val clean = relativePath.trim().trimStart('/')
             require(clean.isNotEmpty()) { "File name cannot be empty" }
             if (mountedTreeUri != null) {
@@ -548,6 +583,7 @@ class WorkspaceFileManager(private val context: Context) {
 
     suspend fun createFolder(relativePath: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            require(hasMountedDirectory) { "No device folder open. Open a device folder first." }
             val clean = relativePath.trim().trimStart('/')
             require(clean.isNotEmpty()) { "Folder name cannot be empty" }
             if (mountedTreeUri != null) {
@@ -564,6 +600,7 @@ class WorkspaceFileManager(private val context: Context) {
 
     suspend fun renameNode(oldRelativePath: String, newName: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            require(hasMountedDirectory) { "No device folder open." }
             val cleanNew = newName.trim().replace("/", "")
             require(cleanNew.isNotEmpty()) { "Name cannot be empty" }
             val parentRel = oldRelativePath.substringBeforeLast('/', "")
@@ -594,6 +631,7 @@ class WorkspaceFileManager(private val context: Context) {
                 externalFileUris.remove(relativePath)
                 return@runCatching
             }
+            require(hasMountedDirectory) { "No device folder open." }
             val treeUri = mountedTreeUri
             if (treeUri != null) {
                 val docId = resolveSafDocId(relativePath) ?: error("Item not found")
@@ -604,13 +642,15 @@ class WorkspaceFileManager(private val context: Context) {
                 val target = resolveLocalSafe(relativePath)
                 require(target.exists()) { "Item not found" }
                 check(target.deleteRecursively()) { "Could not delete $relativePath" }
+                mountedLocalRepoName?.let { deleteFromPublicDownloads(it, relativePath) }
             }
         }
     }
 
     suspend fun captureSnapshot(): Map<String, String> = withContext(Dispatchers.IO) {
+        if (!hasMountedDirectory) return@withContext emptyMap()
         val snapshot = linkedMapOf<String, String>()
-        val files = listAllFiles()
+        val files = listAllFiles().filterNot { it.startsWith("@device/") }
         for (rel in files) {
             try {
                 val content = readFile(rel)
@@ -625,12 +665,13 @@ class WorkspaceFileManager(private val context: Context) {
     }
 
     suspend fun restoreSnapshot(snapshot: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (!hasMountedDirectory) return@withContext
         if (mountedTreeUri != null) {
             for ((rel, content) in snapshot) {
                 writeFile(rel, content)
             }
         } else {
-            val root = activeLocalRoot()
+            val root = mountedLocalDir ?: return@withContext
             root.listFiles()?.forEach { child ->
                 if (child.name != ".git" && !child.name.startsWith(".codemob")) {
                     child.deleteRecursively()

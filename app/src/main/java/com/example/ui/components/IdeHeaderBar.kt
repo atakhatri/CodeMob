@@ -137,7 +137,7 @@ fun IdeHeaderBar(
 
                     val activePath = state.activeFilePath
                     if (!activePath.isNullOrBlank()) {
-                        val segments = activePath.split('/')
+                        val segments = activePath.removePrefix("@device/").split('/')
                         segments.forEachIndexed { idx, seg ->
                             val isFile = idx == segments.lastIndex
                             Icon(
@@ -162,7 +162,7 @@ fun IdeHeaderBar(
                                             DropdownMenuItem(
                                                 text = {
                                                     Text(
-                                                        text = filePath,
+                                                        text = filePath.removePrefix("@device/"),
                                                         fontFamily = JetBrainsMonoFontFamily,
                                                         fontSize = 12.sp
                                                     )
@@ -452,7 +452,7 @@ fun OpenFileTabsStrip(
 fun EmptyEditorState(
     onOpenDeviceFolder: () -> Unit,
     onOpenDeviceFile: () -> Unit,
-    onOpenExplorer: () -> Unit
+    onCreateDeviceFile: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -475,12 +475,12 @@ fun EmptyEditorState(
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Open a real device folder, pick a device file, or browse the workspace.",
+            text = "Open a folder or file on your device, create a new device file, or clone a GitHub repository in the terminal.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(20.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -489,7 +489,7 @@ fun EmptyEditorState(
                     .testTag("empty_open_device_folder")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Default.FolderOpen, null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(16.dp))
@@ -506,7 +506,7 @@ fun EmptyEditorState(
             ) {
                 Text(
                     "Open File",
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     color = MaterialTheme.colorScheme.onSurface,
                     style = MaterialTheme.typography.labelLarge
                 )
@@ -515,13 +515,13 @@ fun EmptyEditorState(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier
-                    .clickable(onClick = onOpenExplorer)
-                    .testTag("empty_open_explorer")
+                    .clickable(onClick = onCreateDeviceFile)
+                    .testTag("empty_create_device_file")
             ) {
                 Text(
-                    "Explorer",
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    color = MaterialTheme.colorScheme.onSurface,
+                    "New File",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    color = MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelLarge
                 )
             }

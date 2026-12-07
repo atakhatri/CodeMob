@@ -41,9 +41,9 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -89,8 +89,8 @@ import com.example.ui.components.IdeHeaderBar
 import com.example.ui.components.IntegratedTerminalPanel
 import com.example.ui.components.OpenFileTabsStrip
 import com.example.ui.panels.ExplorerPanel
-import com.example.ui.panels.ExtensionsPanel
 import com.example.ui.panels.GitControlPanel
+import com.example.ui.panels.ReferencePanel
 import com.example.ui.panels.SettingsShortcutsPanel
 import com.example.ui.panels.UnifiedDiffModal
 import com.example.ui.theme.CodeMobTheme
@@ -115,6 +115,12 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) viewModel.onDeviceFilePicked(uri)
+    }
+
+    val createFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri: Uri? ->
+        if (uri != null) viewModel.onDeviceFileCreated(uri)
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -186,6 +192,7 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                         isDocked = true,
                         onOpenDeviceFolder = { openFolderLauncher.launch(null) },
                         onOpenDeviceFile = { openFileLauncher.launch(arrayOf("*/*")) },
+                        onCreateDeviceFile = { createFileLauncher.launch("main.py") },
                         modifier = Modifier
                             .width(340.dp)
                             .fillMaxHeight()
@@ -244,7 +251,7 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                             EmptyEditorState(
                                 onOpenDeviceFolder = { openFolderLauncher.launch(null) },
                                 onOpenDeviceFile = { openFileLauncher.launch(arrayOf("*/*")) },
-                                onOpenExplorer = { viewModel.openSidebar(SidebarSection.EXPLORER) }
+                                onCreateDeviceFile = { createFileLauncher.launch("main.py") }
                             )
                         }
 
@@ -339,6 +346,7 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                         isDocked = false,
                         onOpenDeviceFolder = { openFolderLauncher.launch(null) },
                         onOpenDeviceFile = { openFileLauncher.launch(arrayOf("*/*")) },
+                        onCreateDeviceFile = { createFileLauncher.launch("main.py") },
                         modifier = Modifier
                             .fillMaxWidth(0.90f)
                             .fillMaxHeight()
@@ -519,6 +527,7 @@ private fun ActivitySidebarContainer(
     isDocked: Boolean,
     onOpenDeviceFolder: () -> Unit,
     onOpenDeviceFile: () -> Unit,
+    onCreateDeviceFile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val syntax = LocalSyntaxColors.current
@@ -613,11 +622,11 @@ private fun ActivitySidebarContainer(
                         onClick = { viewModel.openSidebar(SidebarSection.GIT) }
                     )
                     ActivityRailIcon(
-                        icon = Icons.Default.Extension,
-                        label = "Extensions",
-                        selected = state.activeSidebarSection == SidebarSection.EXTENSIONS,
-                        tag = "rail_extensions",
-                        onClick = { viewModel.openSidebar(SidebarSection.EXTENSIONS) }
+                        icon = Icons.AutoMirrored.Filled.MenuBook,
+                        label = "Supported Languages & Commands",
+                        selected = state.activeSidebarSection == SidebarSection.REFERENCE,
+                        tag = "rail_reference",
+                        onClick = { viewModel.openSidebar(SidebarSection.REFERENCE) }
                     )
                     Spacer(Modifier.weight(1f))
                     ActivityRailIcon(
@@ -638,14 +647,15 @@ private fun ActivitySidebarContainer(
                             state = state,
                             onOpenFile = { path -> viewModel.openFile(path, closeSidebar = !isDocked) },
                             onToggleDir = viewModel::toggleDirectory,
-                            onCreateFile = { path -> viewModel.createNewFile(path) },
-                            onCreateFolder = viewModel::createNewFolder,
+                            onCreateFileInFolder = { path -> viewModel.createNewFile(path) },
+                            onCreateFolderInFolder = viewModel::createNewFolder,
                             onRenameNode = viewModel::renameNode,
                             onDeleteNode = viewModel::deleteNode,
                             onRefresh = viewModel::refreshWorkspaceAndGit,
                             onOpenDeviceFolder = onOpenDeviceFolder,
                             onOpenDeviceFile = onOpenDeviceFile,
-                            onSwitchToInternalWorkspace = viewModel::switchToInternalWorkspace
+                            onCreateDeviceFile = onCreateDeviceFile,
+                            onCloseMountedFolder = viewModel::closeMountedFolder
                         )
                         SidebarSection.GIT -> GitControlPanel(
                             state = state,
@@ -653,15 +663,11 @@ private fun ActivitySidebarContainer(
                             onRevertAll = viewModel::discardAllChanges,
                             onOpenDiff = viewModel::openFileDiff
                         )
-                        SidebarSection.EXTENSIONS -> ExtensionsPanel(
-                            state = state,
-                            onToggleInstall = viewModel::setExtensionInstalled,
-                            onCreateSampleFile = { ext ->
-                                viewModel.createSampleForExtension(ext)
+                        SidebarSection.REFERENCE -> ReferencePanel(
+                            onRunQuickCommand = { cmd ->
                                 if (!isDocked) viewModel.closeSidebar()
-                            },
-                            onCreateCustomPack = viewModel::createCustomLanguagePack,
-                            onDeleteCustomPack = viewModel::deleteCustomExtension
+                                viewModel.runTerminalCommand(cmd)
+                            }
                         )
                         SidebarSection.SETTINGS -> SettingsShortcutsPanel(
                             state = state,

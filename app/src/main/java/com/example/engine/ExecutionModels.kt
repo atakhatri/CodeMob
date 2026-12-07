@@ -1,6 +1,5 @@
 package com.example.engine
 
-import com.example.data.db.ExtensionPackEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -52,32 +51,10 @@ class CodeExecutionEngine {
     suspend fun execute(
         filePath: String,
         code: String,
-        io: BufferedExecutionIO,
-        installedExtensions: List<ExtensionPackEntity>,
-        allExtensions: List<ExtensionPackEntity>
+        io: BufferedExecutionIO
     ): ExecutionResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
-        val ext = filePath.substringAfterLast('.', "").lowercase()
-        val profile = LanguageRegistry.resolveLanguage(filePath, installedExtensions)
-
-        if (profile.runtimeEngineId == "syntax_only" && ext.isNotEmpty()) {
-            val available = allExtensions.firstOrNull { pack ->
-                !pack.isInstalled && pack.fileExtensionsCsv.split(',').map { it.trim().lowercase() }.contains(ext)
-            }
-            if (available != null && available.runtimeEngineId != "syntax_only") {
-                val msg1 = "Runtime not installed for '.$ext' files."
-                val msg2 = "Open Extensions -> Install '${available.name}' (${available.version}) to run this file."
-                io.onStderr(msg1)
-                io.onStderr(msg2)
-                return@withContext ExecutionResult(
-                    exitCode = 127,
-                    stdout = io.stdout,
-                    stderr = io.stderr,
-                    durationMs = System.currentTimeMillis() - start,
-                    engineName = "CodeMob Runner"
-                )
-            }
-        }
+        val profile = LanguageRegistry.resolveLanguage(filePath)
 
         when (profile.runtimeEngineId) {
             "python" -> PythonInterpreter.execute(code, io)
