@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -48,8 +49,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -247,6 +251,8 @@ private fun TerminalConsoleContent(
     val syntax = LocalSyntaxColors.current
     var inputText by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val inputFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(state.terminalEntries.size) {
         if (state.terminalEntries.isNotEmpty()) {
@@ -254,36 +260,50 @@ private fun TerminalConsoleContent(
         }
     }
 
+    // Auto-focus input bar & raise keyboard whenever a running program or Git command awaits live stdin
+    LaunchedEffect(state.isAwaitingStdin) {
+        if (state.isAwaitingStdin) {
+            runCatching {
+                inputFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        SelectionContainer(
+        // Wrap SelectionContainer in a direct weighted Box so Column properly constrains its height
+        // and NEVER pushes the interactive input bar off-screen.
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                items(state.terminalEntries, key = { it.id }) { item ->
-                    val color = when (item.kind) {
-                        TerminalLineKind.COMMAND -> syntax.terminalPrompt
-                        TerminalLineKind.STDOUT -> syntax.terminalStdout
-                        TerminalLineKind.STDERR -> syntax.terminalStderr
-                        TerminalLineKind.SUCCESS -> syntax.terminalSuccess
-                        TerminalLineKind.INFO -> syntax.terminalInfo
-                        TerminalLineKind.STDIN_ECHO -> MaterialTheme.colorScheme.secondary
+            SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(state.terminalEntries, key = { it.id }) { item ->
+                        val color = when (item.kind) {
+                            TerminalLineKind.COMMAND -> syntax.terminalPrompt
+                            TerminalLineKind.STDOUT -> syntax.terminalStdout
+                            TerminalLineKind.STDERR -> syntax.terminalStderr
+                            TerminalLineKind.SUCCESS -> syntax.terminalSuccess
+                            TerminalLineKind.INFO -> syntax.terminalInfo
+                            TerminalLineKind.STDIN_ECHO -> MaterialTheme.colorScheme.secondary
+                        }
+                        Text(
+                            text = item.text,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = color,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
-                    Text(
-                        text = item.text,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        color = color,
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
             }
         }
@@ -324,7 +344,7 @@ private fun TerminalConsoleContent(
 
         // Real Interactive Prompt (switches seamlessly between shell prompt and live program stdin!)
         val barBg = if (state.isAwaitingStdin) {
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.48f)
         } else {
             MaterialTheme.colorScheme.surface
         }
@@ -333,6 +353,22 @@ private fun TerminalConsoleContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(barBg)
+                .then(
+                    if (state.isAwaitingStdin) {
+                        Modifier.border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+                .clickable {
+                    runCatching {
+                        inputFocusRequester.requestFocus()
+                        keyboardController?.show()
+                    }
+                }
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -354,7 +390,7 @@ private fun TerminalConsoleContent(
                 singleLine = true,
                 textStyle = TextStyle(
                     fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurface
                 ),
                 cursorBrush = SolidColor(if (state.isAwaitingStdin) MaterialTheme.colorScheme.secondary else syntax.cursorColor),
@@ -368,13 +404,21 @@ private fun TerminalConsoleContent(
                     }
                 ),
                 decorationBox = { inner ->
-                    Box(modifier = Modifier.weight(1f)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
                         if (inputText.isEmpty()) {
                             Text(
-                                text = if (state.isAwaitingStdin) "Waiting for program input — type & press Enter..." else "Enter command (shell, git, python, gcc, g++, dotnet)...",
+                                text = if (state.isAwaitingStdin) "Type input & press Send..." else "Enter command (shell, git, python, gcc, g++)...",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                color = if (state.isAwaitingStdin) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                }
                             )
                         }
                         inner()
@@ -382,6 +426,7 @@ private fun TerminalConsoleContent(
                 },
                 modifier = Modifier
                     .weight(1f)
+                    .focusRequester(inputFocusRequester)
                     .testTag("terminal_command_input")
             )
             IconButton(
@@ -391,13 +436,13 @@ private fun TerminalConsoleContent(
                         inputText = ""
                     }
                 },
-                modifier = Modifier.size(34.dp).testTag("terminal_send_button")
+                modifier = Modifier.size(36.dp).testTag("terminal_send_button")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.Send,
                     contentDescription = if (state.isAwaitingStdin) "Send Input" else "Run Command",
                     tint = if (state.isAwaitingStdin) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
