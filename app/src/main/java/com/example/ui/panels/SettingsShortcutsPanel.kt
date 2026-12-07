@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +42,7 @@ import com.example.data.db.EditorSettingsEntity
 import com.example.ui.IdeUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalSyntaxColors
+import com.example.update.AppUpdateChecker
 
 @Composable
 fun SettingsShortcutsPanel(
@@ -49,8 +51,10 @@ fun SettingsShortcutsPanel(
     onCheckForUpdate: () -> Unit
 ) {
     val syntax = LocalSyntaxColors.current
+    val context = LocalContext.current
     val settings = state.settings
     var quickKeysDraft by remember(settings.quickKeysCsv) { mutableStateOf(settings.quickKeysCsv) }
+    val installedVersion = remember(context) { AppUpdateChecker.getInstalledVersion(context) }
     val hasConfiguredUpdateUrl = remember {
         val raw = BuildConfig.CODEMOB_UPDATE_URL.trim()
         raw.isNotEmpty() && raw != "MY_CODEMOB_UPDATE_URL"
@@ -107,7 +111,7 @@ fun SettingsShortcutsPanel(
                         ) {
                             Text("Installed Version", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "v${BuildConfig.VERSION_NAME}",
+                                text = "v${installedVersion.versionName} (build ${installedVersion.versionCode})",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,

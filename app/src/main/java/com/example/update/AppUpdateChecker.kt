@@ -1,13 +1,23 @@
 package com.example.update
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
+import java.util.concurrent.TimeUnit
 
 data class ReleaseUpdateInfo(
     val tagName: String,
@@ -19,6 +29,11 @@ data class ReleaseUpdateInfo(
     val apkSizeBytes: Long
 )
 
+data class InstalledAppVersion(
+    val versionName: String,
+    val versionCode: Long
+)
+
 object AppUpdateChecker {
 
     private val allowedHosts = setOf(
@@ -27,6 +42,40 @@ object AppUpdateChecker {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
     )
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    fun getInstalledVersion(context: Context): InstalledAppVersion {
+        return try {
+            val pm = context.packageManager
+            val info: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            val name = info.versionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+            InstalledAppVersion(versionName = name, versionCode = code)
+        } catch (_: Exception) {
+            InstalledAppVersion(
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE.toLong()
+            )
+        }
+    }
 
     fun normalizeToLatestReleaseApiUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim().trim('"', '\'').removeSuffix("/")
@@ -65,21 +114,19 @@ object AppUpdateChecker {
             val apiUrl = normalizeToLatestReleaseApiUrl(configuredReleaseUrl)
                 ?: return@runCatching null
 
-            val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "CodeMob-Android-IDE")
-            }
-            val body = try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("Release check failed (HTTP $code)")
+            val req = Request.Builder()
+                .url(apiUrl)
+                .get()
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "CodeMob-Android-IDE")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .build()
+
+            val body = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("Release check failed (HTTP ${resp.code})")
                 }
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } finally {
-                conn.disconnect()
+                resp.body?.string().orEmpty()
             }
 
             val json = JSONObject(body)
@@ -129,43 +176,135 @@ object AppUpdateChecker {
         context: Context,
         downloadUrl: String,
         fileName: String,
+        expectedSizeBytes: Long = 0L,
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             require(isAllowedHttpsUrl(downloadUrl)) { "Blocked download URL outside GitHub hosts" }
-            val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "codemob-update.apk" }
+            val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .ifBlank { "codemob-update.apk" }
+                .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
+
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+            // Remove older cached APK files so storage stays clean
+            updatesDir.listFiles()?.forEach { old ->
+                if (old.isFile) old.delete()
+            }
+
+            val tempFile = File(updatesDir, "$safeName.tmp")
             val outFile = File(updatesDir, safeName)
 
-            val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "CodeMob-Android-IDE")
-            }
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) error("Download failed (HTTP $code)")
-                val total = conn.contentLengthLong.coerceAtLeast(1L)
+            val req = Request.Builder()
+                .url(downloadUrl)
+                .get()
+                .header("Accept", "application/octet-stream")
+                .header("User-Agent", "CodeMob-Android-IDE")
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("APK download failed (HTTP ${resp.code})")
+                }
+                val finalUrl = resp.request.url.toString()
+                require(isAllowedHttpsUrl(finalUrl)) { "Blocked redirect outside GitHub hosts" }
+
+                val body = resp.body ?: error("Empty download response body")
+                val total = when {
+                    body.contentLength() > 0L -> body.contentLength()
+                    expectedSizeBytes > 0L -> expectedSizeBytes
+                    else -> -1L
+                }
+
                 var copied = 0L
-                conn.inputStream.use { input ->
-                    outFile.outputStream().use { output ->
-                        val buf = ByteArray(8192)
+                body.byteStream().use { input ->
+                    tempFile.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
                         while (true) {
                             val read = input.read(buf)
                             if (read <= 0) break
                             output.write(buf, 0, read)
                             copied += read
-                            onProgress((copied.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                            if (total > 0L) {
+                                onProgress((copied.toFloat() / total.toFloat()).coerceIn(0f, 0.99f))
+                            }
                         }
+                        output.flush()
                     }
                 }
-            } finally {
-                conn.disconnect()
             }
+
+            if (outFile.exists()) outFile.delete()
+            if (!tempFile.renameTo(outFile)) {
+                tempFile.copyTo(outFile, overwrite = true)
+                tempFile.delete()
+            }
+
+            validateDownloadedApk(context, outFile).getOrThrow()
             onProgress(1f)
             outFile
         }
+    }
+
+    fun validateDownloadedApk(context: Context, apkFile: File): Result<PackageInfo> = runCatching {
+        require(apkFile.exists() && apkFile.length() > 10_000L) {
+            "Downloaded APK is missing or incomplete (${apkFile.length()} bytes)."
+        }
+        val header = ByteArray(4)
+        apkFile.inputStream().use { it.read(header) }
+        val isZip = header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte() &&
+            header[2] == 0x03.toByte() &&
+            header[3] == 0x04.toByte()
+        require(isZip) { "Downloaded file is not a valid APK package." }
+
+        val pm = context.packageManager
+        val archiveInfo: PackageInfo = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        }) ?: error("Android could not parse the downloaded APK package.")
+
+        require(archiveInfo.packageName == context.packageName) {
+            "APK package ID mismatch (${archiveInfo.packageName} != ${context.packageName})."
+        }
+        archiveInfo
+    }
+
+    fun canRequestPackageInstalls(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    fun buildUnknownSourcesSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+        } else {
+            Intent(Settings.ACTION_SECURITY_SETTINGS)
+        }
+    }
+
+    fun buildDirectInstallIntent(context: Context, apkFile: File): Intent {
+        val authority = "${context.packageName}.fileprovider"
+        val contentUri: Uri = FileProvider.getUriForFile(context, authority, apkFile)
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("CodeMob APK Update", contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun launchDirectInstall(context: Context, apkFile: File): Result<Unit> = runCatching {
+        require(apkFile.exists()) { "Downloaded APK file was cleared from cache. Please tap Update Now again." }
+        val intent = buildDirectInstallIntent(context, apkFile)
+        context.startActivity(intent)
     }
 
     fun isAllowedHttpsUrl(url: String): Boolean {

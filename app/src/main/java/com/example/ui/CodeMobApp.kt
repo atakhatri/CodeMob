@@ -123,6 +123,46 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
         if (uri != null) viewModel.onDeviceFileCreated(uri)
     }
 
+    val installedVersion = remember(context) { AppUpdateChecker.getInstalledVersion(context) }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pendingApk = viewModel.uiState.value.downloadedUpdateFile
+        if (pendingApk != null) {
+            if (AppUpdateChecker.canRequestPackageInstalls(context)) {
+                AppUpdateChecker.launchDirectInstall(context, pendingApk).fold(
+                    onSuccess = { viewModel.dismissUpdateDialog() },
+                    onFailure = { err ->
+                        viewModel.reportUpdateError(err.message ?: "Unable to launch package installer.")
+                    }
+                )
+            } else {
+                viewModel.reportUpdateError("Enable 'Allow from this source' in Settings, then tap Install Now again.")
+            }
+        }
+    }
+
+    fun triggerDirectApkInstall(apkFile: java.io.File) {
+        if (!AppUpdateChecker.canRequestPackageInstalls(context)) {
+            viewModel.reportUpdateError("Allow CodeMob to install app updates in Android Settings, then return here.")
+            runCatching {
+                unknownSourcesLauncher.launch(AppUpdateChecker.buildUnknownSourcesSettingsIntent(context))
+            }.onFailure { err ->
+                viewModel.reportUpdateError(err.message ?: "Could not open Install Unknown Apps settings.")
+            }
+            return
+        }
+        AppUpdateChecker.launchDirectInstall(context, apkFile).fold(
+            onSuccess = {
+                viewModel.dismissUpdateDialog()
+            },
+            onFailure = { err ->
+                viewModel.reportUpdateError(err.message ?: "Failed to open Android package installer.")
+            }
+        )
+    }
+
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
         if (msg != null) {
@@ -396,7 +436,7 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                                     color = MaterialTheme.colorScheme.primaryContainer
                                 ) {
                                     Text(
-                                        text = "v${BuildConfig.VERSION_NAME} → ${update.tagName}",
+                                        text = "v${installedVersion.versionName} → ${update.tagName}",
                                         fontFamily = JetBrainsMonoFontFamily,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
@@ -455,7 +495,7 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "Release verified! Tap Install Now to open the verified GitHub APK package.",
+                                        text = "APK verified & ready! Tap Install Now to launch the Android installer directly.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.secondary
                                     )
@@ -473,20 +513,27 @@ fun CodeMobApp(viewModel: CodeMobViewModel) {
                         }
                     },
                     confirmButton = {
-                        if (state.downloadedUpdateFile != null || update.apkDownloadUrl == null) {
+                        val downloadedApk = state.downloadedUpdateFile
+                        if (downloadedApk != null) {
+                            Button(
+                                onClick = { triggerDirectApkInstall(downloadedApk) },
+                                modifier = Modifier.testTag("update_direct_install_button")
+                            ) {
+                                Text("Install Now")
+                            }
+                        } else if (update.apkDownloadUrl == null) {
                             Button(
                                 onClick = {
-                                    val targetUrl = update.apkDownloadUrl ?: update.htmlUrl
-                                    if (AppUpdateChecker.isAllowedHttpsUrl(targetUrl)) {
+                                    if (AppUpdateChecker.isAllowedHttpsUrl(update.htmlUrl)) {
                                         runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.htmlUrl)))
                                         }
                                     }
                                     viewModel.dismissUpdateDialog()
                                 },
-                                modifier = Modifier.testTag("update_direct_install_button")
+                                modifier = Modifier.testTag("update_open_release_button")
                             ) {
-                                Text(if (update.apkDownloadUrl != null) "Install Now" else "Open Release")
+                                Text("Open Release")
                             }
                         } else {
                             Button(

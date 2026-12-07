@@ -1088,9 +1088,10 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             if (!silent) postStatus("CODEMOB_UPDATE_URL is not configured in project Secrets")
             return
         }
+        val installed = AppUpdateChecker.getInstalledVersion(getApplication())
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingUpdate = true, updateError = null) }
-            AppUpdateChecker.checkForUpdate(url, BuildConfig.VERSION_NAME).fold(
+            AppUpdateChecker.checkForUpdate(url, installed.versionName).fold(
                 onSuccess = { release ->
                     _uiState.update {
                         it.copy(
@@ -1101,7 +1102,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                         )
                     }
                     if (release == null && !silent) {
-                        postStatus("CodeMob v${BuildConfig.VERSION_NAME} is up to date")
+                        postStatus("CodeMob v${installed.versionName} (build ${installed.versionCode}) is up to date")
                     }
                 },
                 onFailure = { err ->
@@ -1122,6 +1123,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 context = getApplication(),
                 downloadUrl = apkUrl,
                 fileName = apkName,
+                expectedSizeBytes = release.apkSizeBytes,
                 onProgress = { pct ->
                     _uiState.update { it.copy(updateDownloadProgress = pct) }
                 }
@@ -1134,6 +1136,10 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 }
             )
         }
+    }
+
+    fun reportUpdateError(message: String) {
+        _uiState.update { it.copy(updateError = message) }
     }
 
     fun dismissUpdateDialog() {

@@ -277,7 +277,12 @@ class CodeMobEngineTest {
             AppUpdateChecker.normalizeToLatestReleaseApiUrl("https://github.com/octocat/codemob/releases/latest")
         )
         assertNull(AppUpdateChecker.normalizeToLatestReleaseApiUrl("http://evil.example.com/releases"))
+        assertTrue(AppUpdateChecker.isNewerVersion("v1.0.1", "1.0"))
+        assertFalse(AppUpdateChecker.isNewerVersion("v1.0.1", "1.0.1"))
+        assertTrue(AppUpdateChecker.isNewerVersion("v1.0.2", "1.0.1"))
         assertTrue(AppUpdateChecker.isNewerVersion("v1.2.0", "1.0"))
         assertFalse(AppUpdateChecker.isNewerVersion("v1.0.0", "1.0"))
+        assertEquals("1.0.1", BuildConfig.VERSION_NAME)
+        assertEquals(2, BuildConfig.VERSION_CODE)
     }
 }
