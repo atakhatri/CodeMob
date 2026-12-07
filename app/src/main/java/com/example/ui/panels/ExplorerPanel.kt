@@ -239,7 +239,11 @@ fun ExplorerPanel(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (state.isDeviceFolderMounted) "Device: ${state.workspaceName}" else "Workspace: ${state.workspaceName}",
+                    text = when {
+                        state.isDownloadsCloneMounted -> "Downloads/CodeMob/${state.workspaceName}"
+                        state.isDeviceFolderMounted -> "Device: ${state.workspaceName}"
+                        else -> "Workspace: ${state.workspaceName}"
+                    },
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,

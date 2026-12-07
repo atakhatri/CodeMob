@@ -271,9 +271,9 @@ private fun TerminalConsoleContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val presets = if (state.isGitInitialized) {
-                    listOf("ls", "git status", "git add .", "git log", "git push", "git pull", "clear")
+                    listOf("git status", "git add .", "git sync", "git pull", "git push", "git help", "ls", "clear")
                 } else {
-                    listOf("ls", "git init", "help", "clear")
+                    listOf("git help", "git init", "ls", "help", "clear")
                 }
                 presets.forEach { preset ->
                     Surface(

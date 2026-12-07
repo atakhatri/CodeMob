@@ -133,6 +133,65 @@ class CodeMobEngineTest {
     }
 
     @Test
+    fun pythonClassTwoSumExecutesAndPassesDiagnosticsWithZeroErrors() {
+        val code = """
+            class Solution(object):
+                def twoSum(self, nums, target):
+                    seen = {}
+                    for i, num in enumerate(nums):
+                        need = target - num
+                        if need in seen:
+                            return [seen[need], i]
+                        seen[num] = i
+                    return []
+            S1 = Solution()
+            print(S1.twoSum([3,2,5,9], 8))
+        """.trimIndent()
+        val exts = LanguageRegistry.defaultExtensions()
+        val py = LanguageRegistry.resolveLanguage("solution.py", exts)
+        val diags = DiagnosticsEngine.analyze(code, py)
+        assertTrue("Expected zero diagnostics, got: $diags", diags.isEmpty())
+
+        val res = PythonInterpreter.execute(code, BufferedExecutionIO())
+        assertEquals("Errors: ${res.stderr}", 0, res.exitCode)
+        assertEquals("[0, 2]", res.stdout.last())
+    }
+
+    @Test
+    fun pythonAdvancedFeaturesExecuteCorrectly() {
+        val code = """
+            from collections import Counter, defaultdict
+
+            class Animal:
+                def __init__(self, name):
+                    self.name = name
+                def speak(self):
+                    return f"{self.name} makes a sound"
+
+            class Dog(Animal):
+                def speak(self):
+                    return f"{self.name} barks"
+
+            d = Dog("Rex")
+            squares = [x * x for x in range(1, 6) if x % 2 == 1]
+            pairs = sorted([(2, "b"), (1, "a"), (3, "c")], key=lambda p: p[0])
+            a, b = 10, 20
+            a, b = b, a
+            counts = Counter("banana")
+            groups = defaultdict(list)
+            groups["odd"].append(3)
+            print(d.speak(), squares, pairs[0][1], a, b, counts["a"], groups["odd"], "abc"[::-1])
+        """.trimIndent()
+        val exts = LanguageRegistry.defaultExtensions()
+        val py = LanguageRegistry.resolveLanguage("advanced.py", exts)
+        assertTrue(DiagnosticsEngine.analyze(code, py).isEmpty())
+
+        val res = PythonInterpreter.execute(code, BufferedExecutionIO())
+        assertEquals("Errors: ${res.stderr}", 0, res.exitCode)
+        assertEquals("Rex barks [1, 9, 25] a 20 10 3 [3] cba", res.stdout.last())
+    }
+
+    @Test
     fun diagnosticsCatchesPythonAndCFamilyIssues() {
         val exts = LanguageRegistry.defaultExtensions()
         val py = LanguageRegistry.resolveLanguage("test.py", exts)
@@ -150,6 +209,14 @@ class CodeMobEngineTest {
         assertEquals(
             "https://api.github.com/repos/octocat/codemob/releases/latest",
             AppUpdateChecker.normalizeToLatestReleaseApiUrl("https://github.com/octocat/codemob/releases")
+        )
+        assertEquals(
+            "https://api.github.com/repos/octocat/codemob/releases/latest",
+            AppUpdateChecker.normalizeToLatestReleaseApiUrl("https://github.com/octocat/codemob")
+        )
+        assertEquals(
+            "https://api.github.com/repos/octocat/codemob/releases/latest",
+            AppUpdateChecker.normalizeToLatestReleaseApiUrl("https://github.com/octocat/codemob/releases/latest")
         )
         assertNull(AppUpdateChecker.normalizeToLatestReleaseApiUrl("http://evil.example.com/releases"))
         assertTrue(AppUpdateChecker.isNewerVersion("v1.2.0", "1.0"))

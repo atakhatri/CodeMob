@@ -5,6 +5,7 @@ import com.example.data.workspace.WorkspaceFileManager
 import com.example.engine.BufferedExecutionIO
 import com.example.engine.CodeExecutionEngine
 import com.example.git.DiffLineType
+import com.example.git.GitAuthRequiredException
 import com.example.git.GitControlEngine
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -24,6 +25,7 @@ data class TerminalCommandOutcome(
     val clearRequested: Boolean = false,
     val workspaceMutated: Boolean = false,
     val gitMutated: Boolean = false,
+    val workspaceSwitched: Boolean = false,
     val updatedGitAuthor: String? = null,
     val updatedGitToken: String? = null
 )
@@ -58,6 +60,7 @@ class TerminalCommandProcessor(
         var nextCwd = cwd
         var mutatedFs = false
         var mutatedGit = false
+        var switchedWorkspace = false
         var newAuthor: String? = null
         var newToken: String? = null
 
@@ -68,10 +71,7 @@ class TerminalCommandProcessor(
                 out.add(entry("CodeMob Terminal — Available Commands:", TerminalLineKind.INFO))
                 out.add(entry("  Files:    ls [dir], cd <dir>, pwd, cat <file>, touch <file>, mkdir <dir>, rm <path>", TerminalLineKind.STDOUT))
                 out.add(entry("  Runners:  python, node, java, gcc/crun, g++/cpp, csharp/dotnet, lua, sql, sh <file>", TerminalLineKind.STDOUT))
-                out.add(entry("  Git:      git init | status | add <. | file> | reset | restore <file> | commit -m \"msg\"", TerminalLineKind.STDOUT))
-                out.add(entry("            git branch [-d] [name] | checkout [-b] <br> | merge <br> | log | diff", TerminalLineKind.STDOUT))
-                out.add(entry("            git remote [-v | add <name> <url> | remove <name>] | fetch | pull | push | clone <url>", TerminalLineKind.STDOUT))
-                out.add(entry("            git config user.name \"Name\" | git config token <PAT>", TerminalLineKind.STDOUT))
+                out.add(entry("  Git:      Type 'git help' for full Git command instructions & sync guide.", TerminalLineKind.STDOUT))
             }
 
             "pwd" -> out.add(entry(if (cwd.isEmpty()) "/$wsName" else "/$wsName/$cwd", TerminalLineKind.STDOUT))
@@ -205,14 +205,15 @@ class TerminalCommandProcessor(
             }
 
             "git" -> {
-                val gitRes = handleGitCommand(args, cwd, gitAuthor, gitToken)
+                val gitRes = handleGitCommand(args, cwd, gitAuthor, gitToken, interactiveIoFactory)
                 out.addAll(gitRes.entries)
                 if (gitRes.mutated) { mutatedGit = true; mutatedFs = true }
+                if (gitRes.workspaceSwitched) { switchedWorkspace = true; nextCwd = "" }
                 newAuthor = gitRes.updatedAuthor
                 newToken = gitRes.updatedToken
             }
 
-            else -> out.add(entry("codemob-sh: command not found: $cmd (type 'help' for commands)", TerminalLineKind.STDERR))
+            else -> out.add(entry("codemob-sh: command not found: $cmd (type 'help' or 'git help')", TerminalLineKind.STDERR))
         }
 
         return TerminalCommandOutcome(
@@ -220,6 +221,7 @@ class TerminalCommandProcessor(
             newWorkingDir = nextCwd,
             workspaceMutated = mutatedFs,
             gitMutated = mutatedGit,
+            workspaceSwitched = switchedWorkspace,
             updatedGitAuthor = newAuthor,
             updatedGitToken = newToken
         )
@@ -228,17 +230,82 @@ class TerminalCommandProcessor(
     private data class GitCmdResult(
         val entries: List<TerminalEntry>,
         val mutated: Boolean = false,
+        val workspaceSwitched: Boolean = false,
         val updatedAuthor: String? = null,
         val updatedToken: String? = null
     )
 
-    private suspend fun handleGitCommand(args: List<String>, cwd: String, author: String, token: String): GitCmdResult {
+    private fun buildGitHelp(topic: String?): List<TerminalEntry> {
+        val lines = mutableListOf<TerminalEntry>()
+        when (topic?.lowercase()) {
+            "init" -> {
+                lines.add(entry("git init [-b <branch>]", TerminalLineKind.INFO))
+                lines.add(entry("  Initializes a live Git repository in the current workspace (default branch: main).", TerminalLineKind.STDOUT))
+                lines.add(entry("  Example: git init   or   git init -b main", TerminalLineKind.STDOUT))
+            }
+            "clone" -> {
+                lines.add(entry("git clone <https://github.com/owner/repo>", TerminalLineKind.INFO))
+                lines.add(entry("  Clones a GitHub repo directly into device Download/CodeMob/<repo>/ and opens it.", TerminalLineKind.STDOUT))
+                lines.add(entry("  Works directly on public repos without any token.", TerminalLineKind.STDOUT))
+            }
+            "add" -> {
+                lines.add(entry("git add <file | .>", TerminalLineKind.INFO))
+                lines.add(entry("  Stages one file or all modified/new files (git add .) for the next commit.", TerminalLineKind.STDOUT))
+            }
+            "commit" -> {
+                lines.add(entry("git commit -m \"<message>\"", TerminalLineKind.INFO))
+                lines.add(entry("  Saves a new commit snapshot of all staged files. Stage files first using 'git add .'.", TerminalLineKind.STDOUT))
+            }
+            "push", "pull", "sync" -> {
+                lines.add(entry("git pull [origin] [branch]  |  git push [-u] [origin] [branch]  |  git sync", TerminalLineKind.INFO))
+                lines.add(entry("  pull: Fetches and merges latest files from GitHub into your workspace.", TerminalLineKind.STDOUT))
+                lines.add(entry("  push: Uploads your committed snapshot to GitHub (prompts inline if GitHub requires auth).", TerminalLineKind.STDOUT))
+                lines.add(entry("  sync: Pulls remote updates and pushes local commits in a single command.", TerminalLineKind.STDOUT))
+            }
+            else -> {
+                lines.add(entry("CodeMob Git CLI — Complete Command Reference:", TerminalLineKind.INFO))
+                lines.add(entry("  Start & Clone:", TerminalLineKind.SUCCESS))
+                lines.add(entry("    git init [-b main]                 Initialize Git tracking in current folder", TerminalLineKind.STDOUT))
+                lines.add(entry("    git clone https://github.com/u/r   Clone repo into device Download/CodeMob/<r>/", TerminalLineKind.STDOUT))
+                lines.add(entry("  Track & Commit:", TerminalLineKind.SUCCESS))
+                lines.add(entry("    git status                         Show staged, modified & untracked files", TerminalLineKind.STDOUT))
+                lines.add(entry("    git add .  |  git add <file>       Stage all or specific files", TerminalLineKind.STDOUT))
+                lines.add(entry("    git commit -m \"message\"            Commit staged changes", TerminalLineKind.STDOUT))
+                lines.add(entry("    git diff [file]                    Show line-by-line working tree diff", TerminalLineKind.STDOUT))
+                lines.add(entry("    git reset [file]                   Unstage files", TerminalLineKind.STDOUT))
+                lines.add(entry("    git restore <file>                 Revert uncommitted file changes", TerminalLineKind.STDOUT))
+                lines.add(entry("    git log                            View commit history", TerminalLineKind.STDOUT))
+                lines.add(entry("  Branching & Merging:", TerminalLineKind.SUCCESS))
+                lines.add(entry("    git branch [name | -d name]        List, create, or delete branches", TerminalLineKind.STDOUT))
+                lines.add(entry("    git checkout [-b] <branch>         Switch to or create & switch branch", TerminalLineKind.STDOUT))
+                lines.add(entry("    git merge <branch>                 Merge another branch into current branch", TerminalLineKind.STDOUT))
+                lines.add(entry("  GitHub Sync & Remotes:", TerminalLineKind.SUCCESS))
+                lines.add(entry("    git remote -v                      List connected remotes", TerminalLineKind.STDOUT))
+                lines.add(entry("    git remote add origin <url>        Connect a GitHub repository URL", TerminalLineKind.STDOUT))
+                lines.add(entry("    git fetch [origin]                 Fetch remote branch info from GitHub", TerminalLineKind.STDOUT))
+                lines.add(entry("    git pull [origin] [branch]         Pull latest files from GitHub", TerminalLineKind.STDOUT))
+                lines.add(entry("    git push [-u] [origin] [branch]    Push committed changes to GitHub", TerminalLineKind.STDOUT))
+                lines.add(entry("    git sync [origin] [branch]         Pull & push with GitHub in one step", TerminalLineKind.STDOUT))
+                lines.add(entry("    git config user.name \"Your Name\"   Set commit author name", TerminalLineKind.STDOUT))
+                lines.add(entry("  Tip: Run 'git help <command>' for details on a specific command.", TerminalLineKind.INFO))
+            }
+        }
+        return lines
+    }
+
+    private suspend fun handleGitCommand(
+        args: List<String>,
+        cwd: String,
+        author: String,
+        token: String,
+        interactiveIoFactory: () -> BufferedExecutionIO
+    ): GitCmdResult {
         val out = mutableListOf<TerminalEntry>()
         val sub = args.firstOrNull()?.lowercase()
         val rest = args.drop(1)
 
-        if (sub == null) {
-            out.add(entry("usage: git <init|status|add|commit|branch|checkout|merge|log|diff|remote|fetch|pull|push|clone|config>", TerminalLineKind.INFO))
+        if (sub == null || sub == "help" || sub == "--help" || sub == "-h") {
+            out.addAll(buildGitHelp(rest.firstOrNull()))
             return GitCmdResult(out)
         }
 
@@ -257,11 +324,17 @@ class TerminalCommandProcessor(
                 out.add(entry("usage: git clone https://github.com/<owner>/<repo>", TerminalLineKind.STDERR))
                 return GitCmdResult(out)
             }
+            var capturedToken: String? = null
+            var switched = false
             gitEngine.cloneRepository(url, token, author).fold(
-                onSuccess = { out.add(entry(it, TerminalLineKind.SUCCESS)) },
+                onSuccess = { (msg, embeddedTok) ->
+                    switched = true
+                    capturedToken = embeddedTok
+                    msg.lines().forEach { out.add(entry(it, TerminalLineKind.SUCCESS)) }
+                },
                 onFailure = { out.add(entry("fatal: ${it.message}", TerminalLineKind.STDERR)) }
             )
-            return GitCmdResult(out, mutated = true)
+            return GitCmdResult(out, mutated = switched, workspaceSwitched = switched, updatedToken = capturedToken)
         }
 
         if (sub == "config") {
@@ -272,25 +345,25 @@ class TerminalCommandProcessor(
                     out.add(entry("Updated git user.name = $value", TerminalLineKind.SUCCESS))
                     GitCmdResult(out, updatedAuthor = value)
                 }
-                key == "token" && value.isNotBlank() -> {
-                    out.add(entry("Saved GitHub Personal Access Token for push/pull", TerminalLineKind.SUCCESS))
+                (key == "token" || key == "credential.token") && value.isNotBlank() -> {
+                    out.add(entry("Saved GitHub credentials for push/sync.", TerminalLineKind.SUCCESS))
                     GitCmdResult(out, updatedToken = value)
                 }
                 else -> {
-                    out.add(entry("usage: git config user.name \"Your Name\" | git config token <github_pat>", TerminalLineKind.INFO))
+                    out.add(entry("usage: git config user.name \"Your Name\"", TerminalLineKind.INFO))
                     GitCmdResult(out)
                 }
             }
         }
 
-        // All remaining git commands require an initialized repository
         if (!gitEngine.isInitialized()) {
             out.add(entry("fatal: not a git repository (or any of the parent directories): .git", TerminalLineKind.STDERR))
-            out.add(entry("Hint: run 'git init' followed by 'git add .' to start live tracking.", TerminalLineKind.INFO))
+            out.add(entry("Hint: run 'git init' (or 'git clone <url>') — type 'git help' for all commands.", TerminalLineKind.INFO))
             return GitCmdResult(out)
         }
 
         var mutated = false
+        var updatedTok: String? = null
         when (sub) {
             "status" -> {
                 val repo = gitEngine.getRepo()
@@ -347,8 +420,13 @@ class TerminalCommandProcessor(
 
             "restore" -> {
                 val target = rest.firstOrNull()
-                if (target == null) out.add(entry("usage: git restore <file>", TerminalLineKind.STDERR))
-                else {
+                if (target == null) out.add(entry("usage: git restore <file | .>", TerminalLineKind.STDERR))
+                else if (target == ".") {
+                    gitEngine.discardAllChanges().fold(
+                        onSuccess = { mutated = true; out.add(entry("Reverted $it file(s).", TerminalLineKind.SUCCESS)) },
+                        onFailure = { out.add(entry("error: ${it.message}", TerminalLineKind.STDERR)) }
+                    )
+                } else {
                     gitEngine.discardFileChanges(resolveRel(cwd, target)).fold(
                         onSuccess = { mutated = true; out.add(entry("Restored $target", TerminalLineKind.SUCCESS)) },
                         onFailure = { out.add(entry("error: ${it.message}", TerminalLineKind.STDERR)) }
@@ -426,12 +504,16 @@ class TerminalCommandProcessor(
                 when {
                     rSub == null || rSub == "-v" -> {
                         val remotes = gitEngine.getRemotes()
-                        if (remotes.isEmpty()) out.add(entry("(no remotes configured — use 'git remote add origin https://github.com/user/repo')", TerminalLineKind.INFO))
+                        if (remotes.isEmpty()) out.add(entry("(no remotes configured — use 'git remote add origin https://github.com/owner/repo')", TerminalLineKind.INFO))
                         else remotes.forEach { out.add(entry("${it.name}\t${it.url}", TerminalLineKind.STDOUT)) }
                     }
                     rSub == "add" && rest.size >= 3 -> {
                         gitEngine.addRemote(rest[1], rest[2]).fold(
-                            onSuccess = { mutated = true; out.add(entry("Added remote '${it.name}' -> ${it.url}", TerminalLineKind.SUCCESS)) },
+                            onSuccess = { (remote, embeddedTok) ->
+                                mutated = true
+                                updatedTok = embeddedTok
+                                out.add(entry("Added remote '${remote.name}' -> ${remote.url}", TerminalLineKind.SUCCESS))
+                            },
                             onFailure = { out.add(entry("fatal: ${it.message}", TerminalLineKind.STDERR)) }
                         )
                     }
@@ -466,10 +548,24 @@ class TerminalCommandProcessor(
                 val cleanArgs = rest.filterNot { it == "-u" || it == "--set-upstream" }
                 val rName = cleanArgs.getOrNull(0) ?: "origin"
                 val br = cleanArgs.getOrNull(1)
-                gitEngine.pushToRemote(rName, br, token).fold(
-                    onSuccess = { mutated = true; out.add(entry(it, TerminalLineKind.SUCCESS)) },
-                    onFailure = { out.add(entry("fatal: ${it.message}", TerminalLineKind.STDERR)) }
+                val pushRes = runPushWithInlineAuth(rName, br, token, interactiveIoFactory, out)
+                if (pushRes.first) mutated = true
+                if (pushRes.second != null) updatedTok = pushRes.second
+            }
+
+            "sync" -> {
+                val rName = rest.getOrNull(0) ?: "origin"
+                val br = rest.getOrNull(1)
+                gitEngine.pullFromRemote(rName, br, token, author).fold(
+                    onSuccess = {
+                        mutated = true
+                        out.add(entry("Pull: $it", TerminalLineKind.SUCCESS))
+                    },
+                    onFailure = { out.add(entry("Pull note: ${it.message}", TerminalLineKind.INFO)) }
                 )
+                val pushRes = runPushWithInlineAuth(rName, br, token, interactiveIoFactory, out)
+                if (pushRes.first) mutated = true
+                if (pushRes.second != null) updatedTok = pushRes.second
             }
 
             "log" -> {
@@ -502,9 +598,48 @@ class TerminalCommandProcessor(
                 }
             }
 
-            else -> out.add(entry("git: '$sub' is not a recognized git command. Try 'help'.", TerminalLineKind.STDERR))
+            else -> out.add(entry("git: '$sub' is not a recognized git command. Type 'git help' for full instructions.", TerminalLineKind.STDERR))
         }
-        return GitCmdResult(out, mutated = mutated)
+        return GitCmdResult(out, mutated = mutated, updatedToken = updatedTok)
+    }
+
+    private suspend fun runPushWithInlineAuth(
+        remoteName: String,
+        branch: String?,
+        existingToken: String,
+        interactiveIoFactory: () -> BufferedExecutionIO,
+        out: MutableList<TerminalEntry>
+    ): Pair<Boolean, String?> {
+        val firstAttempt = gitEngine.pushToRemote(remoteName, branch, existingToken)
+        firstAttempt.fold(
+            onSuccess = {
+                out.add(entry(it, TerminalLineKind.SUCCESS))
+                return true to null
+            },
+            onFailure = { err ->
+                if (err is GitAuthRequiredException) {
+                    val io = interactiveIoFactory()
+                    val entered = io.readLine("GitHub write access requires authentication (github.com/settings/tokens). Enter token (or press Enter to cancel): ").trim()
+                    if (entered.isEmpty()) {
+                        out.add(entry("Push cancelled.", TerminalLineKind.INFO))
+                        return false to null
+                    }
+                    gitEngine.pushToRemote(remoteName, branch, entered).fold(
+                        onSuccess = {
+                            out.add(entry(it, TerminalLineKind.SUCCESS))
+                            return true to entered
+                        },
+                        onFailure = { retryErr ->
+                            out.add(entry("fatal: ${retryErr.message}", TerminalLineKind.STDERR))
+                            return false to null
+                        }
+                    )
+                } else {
+                    out.add(entry("fatal: ${err.message}", TerminalLineKind.STDERR))
+                    return false to null
+                }
+            }
+        )
     }
 
     private fun resolveRel(cwd: String, arg: String): String {

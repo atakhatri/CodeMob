@@ -29,14 +29,20 @@ object AppUpdateChecker {
     )
 
     fun normalizeToLatestReleaseApiUrl(rawUrl: String): String? {
-        val trimmed = rawUrl.trim().removeSuffix("/")
+        val trimmed = rawUrl.trim().trim('"', '\'').removeSuffix("/")
         if (trimmed.isEmpty()) return null
         return try {
             val uri = URI(trimmed)
             if (!uri.scheme.equals("https", ignoreCase = true)) return null
             val host = uri.host?.lowercase() ?: return null
             if (host == "api.github.com") {
-                if (uri.path.contains("/releases")) trimmed else null
+                val path = uri.path.trimEnd('/')
+                when {
+                    path.endsWith("/releases/latest") -> "https://api.github.com$path"
+                    path.endsWith("/releases") -> "https://api.github.com$path/latest"
+                    path.contains("/releases/") -> trimmed
+                    else -> null
+                }
             } else if (host == "github.com") {
                 val segs = uri.path.trim('/').split('/').filter { it.isNotEmpty() }
                 if (segs.size < 2) return null

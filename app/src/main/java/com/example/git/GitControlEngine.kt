@@ -36,6 +36,8 @@ data class DiffLine(
     val text: String
 )
 
+class GitAuthRequiredException(message: String) : IllegalStateException(message)
+
 class GitControlEngine(
     private val dao: IdeDao,
     private val workspace: WorkspaceFileManager
@@ -167,13 +169,22 @@ class GitControlEngine(
         }
     }
 
+    suspend fun discardAllChanges(): Result<Int> = runCatching {
+        require(isInitialized()) { "Not a git repository. Run 'git init' first." }
+        val paths = computeWorkingTreeStatus().map { it.relativePath }.distinct()
+        for (path in paths) {
+            discardFileChanges(path)
+        }
+        paths.size
+    }
+
     suspend fun commit(message: String, author: String): Result<GitCommitEntity> = runCatching {
         require(isInitialized()) { "Not a git repository. Run 'git init' first." }
         val cleanMsg = message.trim()
         require(cleanMsg.isNotEmpty()) { "Commit message cannot be empty" }
         val branch = dao.getCurrentBranchOnce(wsKey) ?: error("No active branch")
         val staged = dao.getStagedFilesOnce(wsKey)
-        require(staged.isNotEmpty()) { "Nothing staged to commit. Run 'git add .' or stage files first." }
+        require(staged.isNotEmpty()) { "Nothing staged to commit. Run 'git add .' first." }
 
         val nextSnapshot = getHeadSnapshot().toMutableMap()
         var added = 0
@@ -202,7 +213,7 @@ class GitControlEngine(
             branchName = branch.name,
             parentId = branch.headCommitId.ifBlank { null },
             message = cleanMsg,
-            author = author.ifBlank { "Developer" },
+            author = author.ifBlank { "user" },
             timestamp = timestamp,
             snapshotJson = json,
             changedSummary = summaryParts.joinToString(", ").ifEmpty { "Snapshot saved" }
@@ -279,7 +290,7 @@ class GitControlEngine(
             branchName = current.name,
             parentId = current.headCommitId.ifBlank { null },
             message = msg,
-            author = author.ifBlank { "Developer" },
+            author = author.ifBlank { "user" },
             timestamp = timestamp,
             snapshotJson = json,
             changedSummary = "$mergedCount file(s) merged from $sourceBranchName"
@@ -298,17 +309,23 @@ class GitControlEngine(
     }
 
     // ---------------------------------------------------------
-    // Remotes & Real GitHub HTTPS Push / Pull / Fetch / Clone
+    // Remotes & Real GitHub HTTPS Push / Pull / Fetch / Clone / Sync
     // ---------------------------------------------------------
-    suspend fun addRemote(name: String, url: String): Result<GitRemoteEntity> = runCatching {
+    data class ParsedGitHubUrl(
+        val owner: String,
+        val repo: String,
+        val cleanUrl: String,
+        val embeddedToken: String?
+    )
+
+    suspend fun addRemote(name: String, url: String): Result<Pair<GitRemoteEntity, String?>> = runCatching {
         require(isInitialized()) { "Not a git repository. Run 'git init' first." }
         val cleanName = name.trim()
-        val cleanUrl = url.trim()
         require(cleanName.isNotEmpty()) { "Remote name cannot be empty" }
-        parseGitHubRepo(cleanUrl) // validates https://github.com/owner/repo
-        val entity = GitRemoteEntity(wsKey, cleanName, cleanUrl)
+        val parsed = parseGitHubRepo(url)
+        val entity = GitRemoteEntity(wsKey, cleanName, parsed.cleanUrl)
         dao.upsertRemote(entity)
-        entity
+        entity to parsed.embeddedToken
     }
 
     suspend fun removeRemote(name: String): Result<Unit> = runCatching {
@@ -320,11 +337,11 @@ class GitControlEngine(
         runCatching {
             require(isInitialized()) { "Not a git repository. Run 'git init' first." }
             val remote = dao.getRemoteByName(wsKey, remoteName) ?: error("No such remote '$remoteName'")
-            val (owner, repo) = parseGitHubRepo(remote.url)
-            val branchesJson = githubRequest("GET", "https://api.github.com/repos/$owner/$repo/branches", token)
+            val parsed = parseGitHubRepo(remote.url)
+            val branchesJson = githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/branches", token)
             val arr = JSONArray(branchesJson)
             val names = (0 until arr.length()).map { arr.getJSONObject(it).getString("name") }
-            "Fetched $remoteName ($owner/$repo): branches [${names.joinToString(", ")}]"
+            "Fetched $remoteName (${parsed.owner}/${parsed.repo}): branches [${names.joinToString(", ")}]"
         }
     }
 
@@ -336,16 +353,17 @@ class GitControlEngine(
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(isInitialized()) { "Not a git repository. Run 'git init' first." }
-            val remote = dao.getRemoteByName(wsKey, remoteName) ?: error("No such remote '$remoteName'. Add one via 'git remote add origin https://github.com/user/repo'")
-            val (owner, repo) = parseGitHubRepo(remote.url)
+            val remote = dao.getRemoteByName(wsKey, remoteName)
+                ?: error("No such remote '$remoteName'. Add one via 'git remote add origin https://github.com/owner/repo'")
+            val parsed = parseGitHubRepo(remote.url)
             val currentBranch = dao.getCurrentBranchOnce(wsKey)?.name ?: "main"
             val branch = branchOverride?.takeIf { it.isNotBlank() } ?: currentBranch
 
-            val refJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo/git/ref/heads/$branch", token))
+            val refJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/ref/heads/$branch", token))
             val remoteCommitSha = refJson.getJSONObject("object").getString("sha")
-            val commitObj = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo/git/commits/$remoteCommitSha", token))
+            val commitObj = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/commits/$remoteCommitSha", token))
             val treeSha = commitObj.getJSONObject("tree").getString("sha")
-            val treeObj = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo/git/trees/$treeSha?recursive=1", token))
+            val treeObj = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees/$treeSha?recursive=1", token))
             val entries = treeObj.getJSONArray("tree")
 
             val pulledSnapshot = linkedMapOf<String, String>()
@@ -357,13 +375,13 @@ class GitControlEngine(
                 val size = item.optLong("size", 0L)
                 if (size > 200_000 || path.startsWith(".git/")) continue
                 val blobSha = item.getString("sha")
-                val blobJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo/git/blobs/$blobSha", token))
+                val blobJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/blobs/$blobSha", token))
                 val contentB64 = blobJson.optString("content", "").replace("\n", "")
                 val decoded = String(Base64.decode(contentB64, Base64.DEFAULT), Charsets.UTF_8)
                 pulledSnapshot[path] = decoded
                 workspace.writeFile(path, decoded)
                 pulledFiles++
-                if (pulledFiles >= 60) break
+                if (pulledFiles >= 80) break
             }
 
             val commitMsg = commitObj.optString("message", "Pull from $remoteName/$branch").lines().first()
@@ -374,15 +392,15 @@ class GitControlEngine(
                 branchName = currentBranch,
                 parentId = dao.getCurrentBranchOnce(wsKey)?.headCommitId?.ifBlank { null },
                 message = commitMsg,
-                author = author.ifBlank { owner },
+                author = author.ifBlank { parsed.owner },
                 timestamp = System.currentTimeMillis(),
                 snapshotJson = encodeSnapshot(pulledSnapshot),
-                changedSummary = "Pulled $pulledFiles file(s) from $owner/$repo@$branch"
+                changedSummary = "Pulled $pulledFiles file(s) from ${parsed.owner}/${parsed.repo}@$branch"
             )
             dao.insertCommit(commitEntity)
             dao.updateBranchHead(wsKey, currentBranch, remoteCommitSha)
             dao.clearStagedFiles(wsKey)
-            "Pulled $pulledFiles file(s) from $owner/$repo ($branch @ ${remoteCommitSha.take(7)})"
+            "Pulled $pulledFiles file(s) from ${parsed.owner}/${parsed.repo} ($branch @ ${remoteCommitSha.take(7)})"
         }
     }
 
@@ -393,25 +411,26 @@ class GitControlEngine(
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(isInitialized()) { "Not a git repository. Run 'git init' first." }
-            require(token.isNotBlank()) { "GitHub Personal Access Token required to push. Set it in Source Control -> Remote or Settings." }
             val remote = dao.getRemoteByName(wsKey, remoteName) ?: error("No such remote '$remoteName'")
-            val (owner, repo) = parseGitHubRepo(remote.url)
+            val parsed = parseGitHubRepo(remote.url)
+            val effectiveToken = token.trim().ifBlank { parsed.embeddedToken.orEmpty() }
+            if (effectiveToken.isBlank()) {
+                throw GitAuthRequiredException("GitHub requires authentication to push to ${parsed.owner}/${parsed.repo}.")
+            }
             val current = dao.getCurrentBranchOnce(wsKey) ?: error("No active branch")
-            require(current.headCommitId.isNotBlank()) { "No local commits yet. Stage & commit before pushing." }
+            require(current.headCommitId.isNotBlank()) { "No local commits yet. Run 'git add .' and 'git commit -m \"msg\"' before pushing." }
             val localCommit = dao.getCommitById(current.headCommitId) ?: error("Local HEAD commit not found")
             val branch = branchOverride?.takeIf { it.isNotBlank() } ?: current.name
             val snapshot = decodeSnapshot(localCommit.snapshotJson)
             require(snapshot.isNotEmpty()) { "Nothing in commit snapshot to push." }
 
-            // 1. Check remote branch ref (if exists) to get parent commit SHA
             val parentSha: String? = try {
-                val refJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo/git/ref/heads/$branch", token))
+                val refJson = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/ref/heads/$branch", effectiveToken))
                 refJson.getJSONObject("object").getString("sha")
             } catch (_: Exception) {
                 null
             }
 
-            // 2. Create tree entries from snapshot
             val treeArray = JSONArray()
             for ((path, content) in snapshot) {
                 val entry = JSONObject().apply {
@@ -424,45 +443,49 @@ class GitControlEngine(
             }
             val treePayload = JSONObject().put("tree", treeArray)
             val treeResp = JSONObject(
-                githubRequest("POST", "https://api.github.com/repos/$owner/$repo/git/trees", token, treePayload.toString())
+                githubRequest("POST", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees", effectiveToken, treePayload.toString())
             )
             val newTreeSha = treeResp.getString("sha")
 
-            // 3. Create remote commit
             val commitPayload = JSONObject().apply {
                 put("message", localCommit.message)
                 put("tree", newTreeSha)
                 if (parentSha != null) put("parents", JSONArray().put(parentSha))
             }
             val commitResp = JSONObject(
-                githubRequest("POST", "https://api.github.com/repos/$owner/$repo/git/commits", token, commitPayload.toString())
+                githubRequest("POST", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/commits", effectiveToken, commitPayload.toString())
             )
             val newCommitSha = commitResp.getString("sha")
 
-            // 4. Update or create branch ref on GitHub
             if (parentSha != null) {
                 val patchBody = JSONObject().put("sha", newCommitSha).put("force", true).toString()
-                githubRequest("PATCH", "https://api.github.com/repos/$owner/$repo/git/refs/heads/$branch", token, patchBody)
+                githubRequest("PATCH", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/refs/heads/$branch", effectiveToken, patchBody)
             } else {
                 val createRefBody = JSONObject().put("ref", "refs/heads/$branch").put("sha", newCommitSha).toString()
-                githubRequest("POST", "https://api.github.com/repos/$owner/$repo/git/refs", token, createRefBody)
+                githubRequest("POST", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/refs", effectiveToken, createRefBody)
             }
-            "Pushed ${snapshot.size} file(s) to $owner/$repo ($branch -> ${newCommitSha.take(7)})"
+            "Pushed ${snapshot.size} file(s) to ${parsed.owner}/${parsed.repo} ($branch -> ${newCommitSha.take(7)})"
         }
     }
 
-    suspend fun cloneRepository(repoUrl: String, token: String, author: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun cloneRepository(repoUrl: String, token: String, author: String): Result<Pair<String, String?>> = withContext(Dispatchers.IO) {
         runCatching {
-            val (owner, repo) = parseGitHubRepo(repoUrl)
-            val repoInfo = JSONObject(githubRequest("GET", "https://api.github.com/repos/$owner/$repo", token))
+            val parsed = parseGitHubRepo(repoUrl)
+            val effectiveToken = token.trim().ifBlank { parsed.embeddedToken.orEmpty() }
+            val repoInfo = JSONObject(githubRequest("GET", "https://api.github.com/repos/${parsed.owner}/${parsed.repo}", effectiveToken))
             val defaultBranch = repoInfo.optString("default_branch", "main")
+
+            // Save cloned repository into the device's Downloads folder so uncommitted changes persist safely
+            val savedLocation = workspace.mountClonedRepoInDownloads(parsed.repo)
+
             initRepository(defaultBranch).getOrThrow()
-            addRemote("origin", repoUrl).getOrThrow()
-            pullFromRemote("origin", defaultBranch, token, author).getOrThrow()
+            addRemote("origin", parsed.cleanUrl).getOrThrow()
+            val pullMsg = pullFromRemote("origin", defaultBranch, effectiveToken, author).getOrThrow()
+            "$pullMsg\nSaved to device $savedLocation" to parsed.embeddedToken
         }
     }
 
-    fun parseGitHubRepo(rawUrl: String): Pair<String, String> {
+    fun parseGitHubRepo(rawUrl: String): ParsedGitHubUrl {
         val trimmed = rawUrl.trim().removeSuffix("/")
         val uri = URI(trimmed)
         require(uri.scheme.equals("https", ignoreCase = true)) { "Only secure HTTPS GitHub URLs are supported." }
@@ -474,7 +497,15 @@ class GitControlEngine(
         require(Regex("^[A-Za-z0-9._-]+$").matches(owner) && Regex("^[A-Za-z0-9._-]+$").matches(repo)) {
             "Invalid GitHub repository owner or name."
         }
-        return owner to repo
+        val embeddedToken = uri.userInfo?.let { info ->
+            if (':' in info) info.substringAfter(':').takeIf { it.isNotBlank() } else info.takeIf { it.isNotBlank() }
+        }
+        return ParsedGitHubUrl(
+            owner = owner,
+            repo = repo,
+            cleanUrl = "https://github.com/$owner/$repo",
+            embeddedToken = embeddedToken
+        )
     }
 
     private fun githubRequest(method: String, apiUrl: String, token: String, body: String? = null): String {

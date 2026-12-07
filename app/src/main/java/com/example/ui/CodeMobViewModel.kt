@@ -64,12 +64,13 @@ data class IdeUiState(
     val extensions: List<ExtensionPackEntity> = emptyList(),
     val workspaceName: String = "workspace",
     val isDeviceFolderMounted: Boolean = false,
+    val isDownloadsCloneMounted: Boolean = false,
     val workspaceNodes: List<WorkspaceNode> = emptyList(),
     val allFilePaths: List<String> = emptyList(),
-    val expandedDirs: Set<String> = setOf("python", "javascript", "java", "c", "cpp", "csharp"),
+    val expandedDirs: Set<String> = emptySet(),
     val openTabs: List<OpenFileTab> = emptyList(),
     val activeFilePath: String? = null,
-    val activeLanguage: LanguageProfile = LanguageRegistry.resolveLanguage("main.py", emptyList()),
+    val activeLanguage: LanguageProfile = LanguageRegistry.resolveLanguage("", emptyList()),
     val diagnostics: List<CodeDiagnostic> = emptyList(),
     val documentSymbols: List<DocumentSymbol> = emptyList(),
     val activeSymbol: DocumentSymbol? = null,
@@ -180,7 +181,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             launch {
                 dao.observeExtensions().collect { list ->
                     _uiState.update { state ->
-                        val activePath = state.activeFilePath ?: "python/fibonacci.py"
+                        val activePath = state.activeFilePath ?: ""
                         val lang = LanguageRegistry.resolveLanguage(activePath, list.filter { it.isInstalled })
                         state.copy(extensions = list, activeLanguage = lang)
                     }
@@ -189,23 +190,23 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             }
 
             refreshWorkspaceAndGit()
-            val starterPath = _uiState.value.allFilePaths.firstOrNull { it.endsWith("fibonacci.py") }
-                ?: _uiState.value.allFilePaths.firstOrNull()
-            if (starterPath != null) {
-                openFile(starterPath)
+            val firstExistingFile = _uiState.value.allFilePaths.firstOrNull()
+            if (firstExistingFile != null) {
+                openFile(firstExistingFile)
             }
 
             appendTerminalLines(
                 listOf(
                     TerminalEntry(terminalSeq++, "CodeMob Integrated Terminal — Python | JS | Java | C | C++ | C# | Git", TerminalLineKind.INFO),
-                    TerminalEntry(terminalSeq++, "Type 'help' for commands, or 'git init' to start source control in this workspace.", TerminalLineKind.INFO)
+                    TerminalEntry(terminalSeq++, "Type 'git help' for full Git CLI instructions, or 'help' for shell commands.", TerminalLineKind.INFO)
                 )
             )
 
             _uiState.update { it.copy(isReady = true) }
 
-            // Real-time background update check on every app startup
-            if (settings.githubReleaseUrl.isNotBlank()) {
+            // Real-time background update check on every app startup using CODEMOB_UPDATE_URL secret
+            val configuredUpdateUrl = BuildConfig.CODEMOB_UPDATE_URL.trim()
+            if (configuredUpdateUrl.isNotEmpty() && configuredUpdateUrl != "MY_CODEMOB_UPDATE_URL") {
                 checkForAppUpdate(silent = true)
             }
         }
@@ -226,6 +227,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     workspaceName = workspace.workspaceDisplayName,
                     isDeviceFolderMounted = workspace.isDeviceFolderMounted,
+                    isDownloadsCloneMounted = workspace.isDownloadsCloneMounted,
                     workspaceNodes = nodes,
                     allFilePaths = allFiles,
                     isGitInitialized = gitInit,
@@ -286,7 +288,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     openTabs = emptyList(),
                     activeFilePath = null,
-                    expandedDirs = setOf("python", "javascript", "java", "c", "cpp", "csharp"),
+                    expandedDirs = emptySet(),
                     terminalCwd = ""
                 )
             }
@@ -872,7 +874,24 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
                 if (outcome.updatedGitToken != null) {
                     updateSettings { it.copy(gitAuthToken = outcome.updatedGitToken) }
                 }
-                if (outcome.workspaceMutated || outcome.gitMutated) {
+                if (outcome.workspaceSwitched) {
+                    updateSettings {
+                        it.copy(
+                            safTreeUri = workspace.persistedWorkspaceUri,
+                            safTreeName = workspace.workspaceDisplayName
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            openTabs = emptyList(),
+                            activeFilePath = null,
+                            expandedDirs = emptySet(),
+                            terminalCwd = ""
+                        )
+                    }
+                    refreshWorkspaceAndGit()
+                    postStatus("Cloned repository saved in Download/CodeMob/${workspace.workspaceDisplayName}")
+                } else if (outcome.workspaceMutated || outcome.gitMutated) {
                     reloadOpenTabsFromDisk()
                     refreshWorkspaceAndGit()
                 }
@@ -964,174 +983,27 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------------------------------------------------------
-    // Live Git Source Control (Explicit git init -> add -> commit -> push/pull)
+    // Working-Tree Diff & Revert (All other Git commands run in Terminal)
     // ---------------------------------------------------------
-    fun initGitRepository() {
-        viewModelScope.launch {
-            gitEngine.initRepository().fold(
-                onSuccess = { msg ->
-                    refreshWorkspaceAndGit()
-                    postStatus(msg)
-                    appendTerminalLines(listOf(TerminalEntry(terminalSeq++, msg, TerminalLineKind.SUCCESS)))
-                },
-                onFailure = { postStatus(it.message ?: "git init failed") }
-            )
-        }
-    }
-
-    fun stageFile(path: String) {
-        viewModelScope.launch {
-            gitEngine.stageFile(path).onFailure { postStatus(it.message ?: "Stage failed") }
-            refreshWorkspaceAndGit()
-        }
-    }
-
-    fun unstageFile(path: String) {
-        viewModelScope.launch {
-            gitEngine.unstageFile(path)
-            refreshWorkspaceAndGit()
-        }
-    }
-
-    fun stageAllFiles() {
-        viewModelScope.launch {
-            gitEngine.stageAll().fold(
-                onSuccess = { postStatus("Staged $it file(s)") },
-                onFailure = { postStatus(it.message ?: "Stage all failed") }
-            )
-            refreshWorkspaceAndGit()
-        }
-    }
-
     fun discardFileChanges(path: String) {
         viewModelScope.launch {
             gitEngine.discardFileChanges(path)
             reloadOpenTabsFromDisk()
             refreshWorkspaceAndGit()
-            postStatus("Restored ${path.substringAfterLast('/')}")
+            postStatus("Reverted ${path.substringAfterLast('/')}")
         }
     }
 
-    fun commitChanges(message: String) {
+    fun discardAllChanges() {
         viewModelScope.launch {
-            gitEngine.commit(message, _uiState.value.settings.gitUserName).fold(
-                onSuccess = { commit ->
-                    refreshWorkspaceAndGit()
-                    postStatus("Committed ${commit.shortHash}: ${commit.message}")
-                },
-                onFailure = { postStatus(it.message ?: "Commit failed") }
-            )
-        }
-    }
-
-    fun createBranch(name: String, switchNow: Boolean = true) {
-        viewModelScope.launch {
-            gitEngine.createBranch(name, switchNow).fold(
-                onSuccess = { refreshWorkspaceAndGit(); postStatus("Created branch '${it.name}'") },
-                onFailure = { postStatus(it.message ?: "Branch creation failed") }
-            )
-        }
-    }
-
-    fun checkoutBranch(name: String) {
-        viewModelScope.launch {
-            gitEngine.checkoutBranch(name).fold(
-                onSuccess = { switched ->
+            gitEngine.discardAllChanges().fold(
+                onSuccess = { count ->
                     reloadOpenTabsFromDisk()
                     refreshWorkspaceAndGit()
-                    postStatus("Switched to branch '$switched'")
+                    postStatus("Reverted $count file(s) to HEAD")
                 },
-                onFailure = { postStatus(it.message ?: "Checkout failed") }
+                onFailure = { postStatus(it.message ?: "Revert failed") }
             )
-        }
-    }
-
-    fun mergeBranch(sourceBranch: String) {
-        viewModelScope.launch {
-            gitEngine.mergeBranch(sourceBranch, _uiState.value.settings.gitUserName).fold(
-                onSuccess = { commit ->
-                    reloadOpenTabsFromDisk()
-                    refreshWorkspaceAndGit()
-                    postStatus("Merged '$sourceBranch' (${commit.shortHash})")
-                },
-                onFailure = { postStatus(it.message ?: "Merge failed") }
-            )
-        }
-    }
-
-    fun deleteBranch(name: String) {
-        viewModelScope.launch {
-            gitEngine.deleteBranch(name).fold(
-                onSuccess = { refreshWorkspaceAndGit(); postStatus("Deleted branch '$name'") },
-                onFailure = { postStatus(it.message ?: "Cannot delete branch") }
-            )
-        }
-    }
-
-    fun addGitRemote(name: String, url: String) {
-        viewModelScope.launch {
-            gitEngine.addRemote(name, url).fold(
-                onSuccess = { refreshWorkspaceAndGit(); postStatus("Added remote '${it.name}'") },
-                onFailure = { postStatus(it.message ?: "Invalid remote URL") }
-            )
-        }
-    }
-
-    fun removeGitRemote(name: String) {
-        viewModelScope.launch {
-            gitEngine.removeRemote(name)
-            refreshWorkspaceAndGit()
-            postStatus("Removed remote '$name'")
-        }
-    }
-
-    fun gitPull(remoteName: String = "origin") {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isGitNetworkBusy = true) }
-            val s = _uiState.value.settings
-            gitEngine.pullFromRemote(remoteName, null, s.gitAuthToken, s.gitUserName).fold(
-                onSuccess = { msg ->
-                    reloadOpenTabsFromDisk()
-                    refreshWorkspaceAndGit()
-                    postStatus(msg)
-                    appendTerminalLines(listOf(TerminalEntry(terminalSeq++, msg, TerminalLineKind.SUCCESS)))
-                },
-                onFailure = { postStatus(it.message ?: "git pull failed") }
-            )
-            _uiState.update { it.copy(isGitNetworkBusy = false) }
-        }
-    }
-
-    fun gitPush(remoteName: String = "origin") {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isGitNetworkBusy = true) }
-            val s = _uiState.value.settings
-            gitEngine.pushToRemote(remoteName, null, s.gitAuthToken).fold(
-                onSuccess = { msg ->
-                    refreshWorkspaceAndGit()
-                    postStatus(msg)
-                    appendTerminalLines(listOf(TerminalEntry(terminalSeq++, msg, TerminalLineKind.SUCCESS)))
-                },
-                onFailure = { postStatus(it.message ?: "git push failed") }
-            )
-            _uiState.update { it.copy(isGitNetworkBusy = false) }
-        }
-    }
-
-    fun gitClone(repoUrl: String) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isGitNetworkBusy = true) }
-            val s = _uiState.value.settings
-            gitEngine.cloneRepository(repoUrl, s.gitAuthToken, s.gitUserName).fold(
-                onSuccess = { msg ->
-                    reloadOpenTabsFromDisk()
-                    refreshWorkspaceAndGit()
-                    postStatus(msg)
-                    appendTerminalLines(listOf(TerminalEntry(terminalSeq++, msg, TerminalLineKind.SUCCESS)))
-                },
-                onFailure = { postStatus(it.message ?: "git clone failed") }
-            )
-            _uiState.update { it.copy(isGitNetworkBusy = false) }
         }
     }
 
@@ -1183,7 +1055,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             id = "custom_${cleanExt}_${System.currentTimeMillis() % 10000}",
             name = cleanName,
             version = "1.0.0",
-            author = _uiState.value.settings.gitUserName,
+            author = _uiState.value.settings.gitUserName.ifBlank { "Custom" },
             category = "Custom",
             description = "Custom language definition for .$cleanExt files.",
             fileExtensionsCsv = cleanExt,
@@ -1216,9 +1088,9 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     // Real-time GitHub Releases Update Checker
     // ---------------------------------------------------------
     fun checkForAppUpdate(silent: Boolean = false) {
-        val url = _uiState.value.settings.githubReleaseUrl.trim()
-        if (url.isEmpty()) {
-            if (!silent) postStatus("Set your GitHub Releases URL in Settings first")
+        val url = BuildConfig.CODEMOB_UPDATE_URL.trim()
+        if (url.isEmpty() || url == "MY_CODEMOB_UPDATE_URL") {
+            if (!silent) postStatus("CODEMOB_UPDATE_URL is not configured in project Secrets")
             return
         }
         viewModelScope.launch {

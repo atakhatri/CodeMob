@@ -649,22 +649,8 @@ private fun ActivitySidebarContainer(
                         )
                         SidebarSection.GIT -> GitControlPanel(
                             state = state,
-                            onInitRepo = viewModel::initGitRepository,
-                            onStageFile = viewModel::stageFile,
-                            onUnstageFile = viewModel::unstageFile,
-                            onStageAll = viewModel::stageAllFiles,
-                            onDiscardFile = viewModel::discardFileChanges,
-                            onCommit = viewModel::commitChanges,
-                            onCreateBranch = { name -> viewModel.createBranch(name, switchNow = true) },
-                            onCheckoutBranch = viewModel::checkoutBranch,
-                            onMergeBranch = viewModel::mergeBranch,
-                            onDeleteBranch = viewModel::deleteBranch,
-                            onAddRemote = viewModel::addGitRemote,
-                            onRemoveRemote = viewModel::removeGitRemote,
-                            onPull = viewModel::gitPull,
-                            onPush = viewModel::gitPush,
-                            onCloneRepo = viewModel::gitClone,
-                            onUpdateGitToken = { token -> viewModel.updateSettings { it.copy(gitAuthToken = token) } },
+                            onRevertFile = viewModel::discardFileChanges,
+                            onRevertAll = viewModel::discardAllChanges,
                             onOpenDiff = viewModel::openFileDiff
                         )
                         SidebarSection.EXTENSIONS -> ExtensionsPanel(
@@ -680,12 +666,6 @@ private fun ActivitySidebarContainer(
                         SidebarSection.SETTINGS -> SettingsShortcutsPanel(
                             state = state,
                             onUpdateSettings = viewModel::updateSettings,
-                            onUpdateShortcut = viewModel::updateShortcut,
-                            onResetShortcuts = viewModel::resetDefaultShortcuts,
-                            onTriggerShortcut = { action ->
-                                if (!isDocked) viewModel.closeSidebar()
-                                viewModel.triggerShortcutAction(action)
-                            },
                             onCheckForUpdate = { viewModel.checkForAppUpdate(silent = false) }
                         )
                     }

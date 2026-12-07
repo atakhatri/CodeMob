@@ -12,26 +12,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,13 +34,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.data.db.EditorSettingsEntity
-import com.example.data.db.KeyboardShortcutEntity
 import com.example.ui.IdeUiState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalSyntaxColors
@@ -56,19 +46,15 @@ import com.example.ui.theme.LocalSyntaxColors
 fun SettingsShortcutsPanel(
     state: IdeUiState,
     onUpdateSettings: ((EditorSettingsEntity) -> EditorSettingsEntity) -> Unit,
-    onUpdateShortcut: (String, String, String) -> Unit,
-    onResetShortcuts: () -> Unit,
-    onTriggerShortcut: (String) -> Unit,
     onCheckForUpdate: () -> Unit
 ) {
     val syntax = LocalSyntaxColors.current
     val settings = state.settings
-    var editingShortcut by remember { mutableStateOf<KeyboardShortcutEntity?>(null) }
     var quickKeysDraft by remember(settings.quickKeysCsv) { mutableStateOf(settings.quickKeysCsv) }
-    var gitAuthorDraft by remember(settings.gitUserName) { mutableStateOf(settings.gitUserName) }
-    var gitTokenDraft by remember(settings.gitAuthToken) { mutableStateOf(settings.gitAuthToken) }
-    var showToken by remember { mutableStateOf(false) }
-    var releaseUrlDraft by remember(settings.githubReleaseUrl) { mutableStateOf(settings.githubReleaseUrl) }
+    val hasConfiguredUpdateUrl = remember {
+        val raw = BuildConfig.CODEMOB_UPDATE_URL.trim()
+        raw.isNotEmpty() && raw != "MY_CODEMOB_UPDATE_URL"
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -79,7 +65,7 @@ fun SettingsShortcutsPanel(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "SETTINGS & SHORTCUTS",
+                text = "SETTINGS",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.Bold
@@ -94,10 +80,10 @@ fun SettingsShortcutsPanel(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // App Updates (GitHub Releases)
+            // App Updates (uses CODEMOB_UPDATE_URL from project Secrets)
             item {
                 Text(
-                    "APP UPDATES (GITHUB RELEASES)",
+                    "APP UPDATES",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold
@@ -129,20 +115,13 @@ fun SettingsShortcutsPanel(
                             )
                         }
                         Text(
-                            text = "CodeMob checks your GitHub Releases URL automatically in the background on every launch.",
+                            text = if (hasConfiguredUpdateUrl) {
+                                "CodeMob automatically checks for new releases in the background on every launch."
+                            } else {
+                                "Release feed not configured. Set CODEMOB_UPDATE_URL in project Secrets to enable background update checks."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = releaseUrlDraft,
-                            onValueChange = {
-                                releaseUrlDraft = it
-                                onUpdateSettings { s -> s.copy(githubReleaseUrl = it.trim()) }
-                            },
-                            label = { Text("GitHub Releases URL", fontSize = 11.sp) },
-                            placeholder = { Text("https://github.com/owner/repo/releases", fontSize = 11.sp) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("setting_github_release_url")
                         )
                         Button(
                             onClick = onCheckForUpdate,
@@ -156,7 +135,7 @@ fun SettingsShortcutsPanel(
                                     color = MaterialTheme.colorScheme.onPrimary
                                 )
                                 Spacer(Modifier.width(8.dp))
-                                Text("Checking GitHub Releases...", fontSize = 12.sp)
+                                Text("Checking Releases...", fontSize = 12.sp)
                             } else {
                                 Icon(Icons.Default.SystemUpdate, null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -290,7 +269,7 @@ fun SettingsShortcutsPanel(
             item {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "MOBILE QUICK-INSERT BAR & GIT IDENTITY",
+                    "MOBILE QUICK-INSERT BAR",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold
@@ -303,7 +282,7 @@ fun SettingsShortcutsPanel(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
                         OutlinedTextField(
                             value = quickKeysDraft,
                             onValueChange = {
@@ -314,161 +293,10 @@ fun SettingsShortcutsPanel(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
-                            value = gitAuthorDraft,
-                            onValueChange = {
-                                gitAuthorDraft = it
-                                onUpdateSettings { s -> s.copy(gitUserName = it) }
-                            },
-                            label = { Text("Git Commit Author", fontSize = 11.sp) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = gitTokenDraft,
-                            onValueChange = {
-                                gitTokenDraft = it
-                                onUpdateSettings { s -> s.copy(gitAuthToken = it) }
-                            },
-                            label = { Text("GitHub Personal Access Token (optional)", fontSize = 11.sp) },
-                            placeholder = { Text("ghp_...", fontSize = 11.sp) },
-                            singleLine = true,
-                            visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-                            trailingIcon = {
-                                IconButton(onClick = { showToken = !showToken }) {
-                                    Icon(
-                                        if (showToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                        contentDescription = "Toggle token visibility",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().testTag("setting_git_token")
-                        )
-                    }
-                }
-            }
-
-            item {
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        "CUSTOMIZABLE KEYBOARD SHORTCUTS",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
-                    )
-                    TextButton(onClick = onResetShortcuts) {
-                        Text("Reset", fontSize = 11.sp)
-                    }
-                }
-                Text(
-                    "Tap any shortcut to customize keybinding, or use Go to trigger it immediately.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            items(state.shortcuts, key = { it.actionId }) { shortcut ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { editingShortcut = shortcut }
-                        .testTag("shortcut_row_${shortcut.actionId}")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = shortcut.label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = shortcut.category,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.clickable { editingShortcut = shortcut }
-                        ) {
-                            Text(
-                                text = "${shortcut.modifier}+${shortcut.key}",
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        OutlinedButton(onClick = { onTriggerShortcut(shortcut.actionId) }) {
-                            Text("Go", fontSize = 10.sp)
-                        }
                     }
                 }
             }
         }
-    }
-
-    if (editingShortcut != null) {
-        val target = editingShortcut!!
-        var selectedMod by remember(target) { mutableStateOf(target.modifier) }
-        var keyInput by remember(target) { mutableStateOf(target.key) }
-
-        AlertDialog(
-            onDismissRequest = { editingShortcut = null },
-            title = { Text("Customize Shortcut") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(target.label, style = MaterialTheme.typography.titleSmall)
-                    Text("Modifier:", style = MaterialTheme.typography.labelSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("Ctrl", "Ctrl+Shift", "Alt").forEach { mod ->
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = if (selectedMod == mod) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.clickable { selectedMod = mod }
-                            ) {
-                                Text(mod, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = keyInput,
-                        onValueChange = { if (it.length <= 2) keyInput = it.uppercase() },
-                        label = { Text("Key (e.g., R, S, K, /, `)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (keyInput.isNotBlank()) {
-                        onUpdateShortcut(target.actionId, selectedMod, keyInput.trim())
-                    }
-                    editingShortcut = null
-                }) { Text("Save Binding") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingShortcut = null }) { Text("Cancel") }
-            }
-        )
     }
 }
 

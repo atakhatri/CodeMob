@@ -128,26 +128,15 @@ object DiagnosticsEngine {
 
     private fun checkPython(code: String): List<CodeDiagnostic> {
         val issues = mutableListOf<CodeDiagnostic>()
-        val blockStarters = Regex("""^(def|class|if|elif|else|for|while|try|except|finally|with)\b""")
         val lines = code.lines()
 
         lines.forEachIndexed { idx, raw ->
             val lineNum = idx + 1
-            val stripped = stripInlineComment(raw, "#").trim()
-            if (stripped.isEmpty()) return@forEachIndexed
-            if (blockStarters.containsMatchIn(stripped) && !stripped.endsWith(":")) {
-                issues.add(CodeDiagnostic(lineNum, stripped.length, "SyntaxError: expected ':' at end of block statement"))
-            }
             if (raw.startsWith("\t") && lines.any { it.startsWith("    ") }) {
                 issues.add(CodeDiagnostic(lineNum, 1, "TabError: inconsistent use of tabs and spaces", DiagnosticSeverity.WARNING))
             }
-            if (stripped.endsWith(";")) {
-                issues.add(CodeDiagnostic(lineNum, stripped.length, "Unnecessary semicolon in Python", DiagnosticSeverity.WARNING))
-            }
         }
-        if (issues.none { it.severity == DiagnosticSeverity.ERROR }) {
-            PythonInterpreter.validateSyntax(code)?.let { issues.add(it) }
-        }
+        PythonInterpreter.validateSyntax(code)?.let { issues.add(it) }
         return issues
     }
 

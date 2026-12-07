@@ -1,9 +1,13 @@
 package com.example.data.workspace
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,26 +28,75 @@ class WorkspaceFileManager(private val context: Context) {
 
     private var mountedTreeUri: Uri? = null
     private var mountedTreeName: String = "workspace"
+    private var mountedLocalDir: File? = null
+    private var mountedLocalRepoName: String? = null
+
     private val safDocIdCache = mutableMapOf<String, String>()
     private val externalFileUris = mutableMapOf<String, Uri>()
 
-    val isDeviceFolderMounted: Boolean get() = mountedTreeUri != null
-    val workspaceDisplayName: String get() = if (mountedTreeUri != null) mountedTreeName else "workspace"
-    val workspaceKey: String get() = mountedTreeUri?.toString() ?: "internal"
+    val isDeviceFolderMounted: Boolean get() = mountedTreeUri != null || mountedLocalDir != null
+    val isDownloadsCloneMounted: Boolean get() = mountedLocalDir != null
+    val workspaceDisplayName: String
+        get() = when {
+            mountedTreeUri != null -> mountedTreeName
+            mountedLocalRepoName != null -> mountedLocalRepoName!!
+            else -> "workspace"
+        }
+    val workspaceKey: String
+        get() = when {
+            mountedTreeUri != null -> mountedTreeUri.toString()
+            mountedLocalDir != null -> "local:${mountedLocalDir!!.absolutePath}"
+            else -> "internal"
+        }
+
+    val persistedWorkspaceUri: String
+        get() = when {
+            mountedTreeUri != null -> mountedTreeUri.toString()
+            mountedLocalDir != null -> "local:${mountedLocalDir!!.absolutePath}"
+            else -> ""
+        }
+
+    private fun activeLocalRoot(): File = mountedLocalDir ?: internalRootDir
 
     suspend fun ensureInternalInitialized(): Boolean = withContext(Dispatchers.IO) {
-        val existed = internalRootDir.exists() && (internalRootDir.listFiles()?.isNotEmpty() == true)
-        if (!internalRootDir.exists()) internalRootDir.mkdirs()
-        if (!existed) {
-            seedStarterWorkspace()
+        if (!internalRootDir.exists()) {
+            internalRootDir.mkdirs()
             true
         } else {
             false
         }
     }
 
+    /**
+     * Mounts a dedicated persistent folder under the device's Downloads storage for a cloned repository
+     * and mirrors written files into public Download/CodeMob/<repoName>/ via zero-permission MediaStore.Downloads.
+     */
+    suspend fun mountClonedRepoInDownloads(repoName: String): String = withContext(Dispatchers.IO) {
+        val safeRepo = repoName.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "repo" }
+        val baseDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val targetDir = File(File(baseDownloads, "CodeMob"), safeRepo).apply { mkdirs() }
+        mountedTreeUri = null
+        mountedTreeName = safeRepo
+        mountedLocalDir = targetDir
+        mountedLocalRepoName = safeRepo
+        safDocIdCache.clear()
+        "Download/CodeMob/$safeRepo"
+    }
+
     suspend fun restorePersistedDeviceFolder(uriString: String, savedName: String): Boolean = withContext(Dispatchers.IO) {
         if (uriString.isBlank()) return@withContext false
+        if (uriString.startsWith("local:")) {
+            val dir = File(uriString.removePrefix("local:"))
+            if (dir.exists() && dir.isDirectory) {
+                mountedTreeUri = null
+                mountedLocalDir = dir
+                mountedLocalRepoName = savedName.ifBlank { dir.name }
+                mountedTreeName = mountedLocalRepoName!!
+                safDocIdCache.clear()
+                return@withContext true
+            }
+            return@withContext false
+        }
         try {
             val uri = Uri.parse(uriString)
             val perms = context.contentResolver.persistedUriPermissions
@@ -52,6 +105,8 @@ class WorkspaceFileManager(private val context: Context) {
             val rootDocId = DocumentsContract.getTreeDocumentId(uri)
             val testUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
             val name = queryDisplayName(testUri).ifBlank { savedName.ifBlank { "Device Folder" } }
+            mountedLocalDir = null
+            mountedLocalRepoName = null
             mountedTreeUri = uri
             mountedTreeName = name
             safDocIdCache.clear()
@@ -76,6 +131,8 @@ class WorkspaceFileManager(private val context: Context) {
             val name = queryDisplayName(rootDocUri).ifBlank {
                 rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Device Folder" }
             }
+            mountedLocalDir = null
+            mountedLocalRepoName = null
             mountedTreeUri = treeUri
             mountedTreeName = name
             safDocIdCache.clear()
@@ -87,6 +144,8 @@ class WorkspaceFileManager(private val context: Context) {
     fun unmountDeviceFolder() {
         mountedTreeUri = null
         mountedTreeName = "workspace"
+        mountedLocalDir = null
+        mountedLocalRepoName = null
         safDocIdCache.clear()
     }
 
@@ -99,7 +158,7 @@ class WorkspaceFileManager(private val context: Context) {
                 // Transient permission still valid
             }
             val name = queryDisplayName(fileUri).ifBlank { "device_file.txt" }
-            val key = "device/$name"
+            val key = "@external/$name"
             externalFileUris[key] = fileUri
             key
         }
@@ -117,148 +176,78 @@ class WorkspaceFileManager(private val context: Context) {
         }
     }
 
-    private fun seedStarterWorkspace() {
-        writeInternalSync(
-            "python/fibonacci.py",
-            """
-# CodeMob Python 3 Starter
-import math
-
-def fibonacci(n):
-    seq = [0, 1]
-    for i in range(2, n):
-        seq.append(seq[i - 1] + seq[i - 2])
-    return seq[:n]
-
-name = input("Your name: ")
-nums = fibonacci(8)
-print(f"Hello {name or 'Coder'}! Fibonacci(8) = {nums}")
-print(f"Sum = {sum(nums)}, Sqrt = {round(math.sqrt(sum(nums)), 3)}")
-""".trimIndent() + "\n"
-        )
-
-        writeInternalSync(
-            "javascript/app.js",
-            """
-// CodeMob JavaScript (ES6+) Starter
-const tasks = [
-    { title: "Open real device folders", done: true },
-    { title: "Run C / C++ / C# code", done: true },
-    { title: "Init live Git repo", done: false }
-];
-
-const summary = (items) => {
-    const doneCount = items.filter((t) => t.done).length;
-    return `${'$'}{doneCount}/${'$'}{items.length} completed`;
-};
-
-console.log("CodeMob JS Engine:", summary(tasks));
-for (const t of tasks) {
-    console.log(`${'$'}{t.done ? "[x]" : "[ ]"} ${'$'}{t.title}`);
-}
-""".trimIndent() + "\n"
-        )
-
-        writeInternalSync(
-            "java/Main.java",
-            """
-// CodeMob Java Starter
-public class Main {
-    public static int factorial(int n) {
-        if (n <= 1) return 1;
-        return n * factorial(n - 1);
-    }
-
-    public static void main(String[] args) {
-        System.out.println("CodeMob Java 21 Ready!");
-        for (int i = 1; i <= 5; i++) {
-            System.out.println(i + "! = " + factorial(i));
+    // ---------------------------------------------------------
+    // Public Downloads Mirror (Zero-permission MediaStore.Downloads on API 29+)
+    // ---------------------------------------------------------
+    private fun mirrorToPublicDownloads(repoName: String, relativePath: String, content: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val cleanRel = relativePath.trim().trimStart('/')
+        if (cleanRel.isEmpty()) return
+        val subDir = cleanRel.substringBeforeLast('/', "")
+        val fileName = cleanRel.substringAfterLast('/')
+        val relMediaPath = buildString {
+            append(Environment.DIRECTORY_DOWNLOADS)
+            append("/CodeMob/")
+            append(repoName)
+            if (subDir.isNotEmpty()) {
+                append("/")
+                append(subDir)
+            }
+            append("/")
         }
-    }
-}
-""".trimIndent() + "\n"
-        )
+        try {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf(relMediaPath, fileName)
+            var existingUri: Uri? = null
+            resolver.query(collection, arrayOf(MediaStore.Downloads._ID), selection, selectionArgs, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    existingUri = Uri.withAppendedPath(collection, id.toString())
+                }
+            }
+            val targetUri = existingUri ?: run {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, relMediaPath)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                resolver.insert(collection, values)
+            } ?: return
 
-        writeInternalSync(
-            "c/main.c",
-            """
-#include <stdio.h>
-
-int sumRange(int n) {
-    int total = 0;
-    for (int i = 1; i <= n; i++) {
-        total += i;
-    }
-    return total;
-}
-
-int main() {
-    printf("CodeMob C99 Ready!\n");
-    printf("Sum 1..10 = %d\n", sumRange(10));
-    return 0;
-}
-""".trimIndent() + "\n"
-        )
-
-        writeInternalSync(
-            "cpp/main.cpp",
-            """
-#include <iostream>
-using namespace std;
-
-int square(int x) {
-    return x * x;
-}
-
-int main() {
-    cout << "CodeMob C++ Ready!" << endl;
-    for (int i = 1; i <= 5; i++) {
-        cout << i << "^2 = " << square(i) << endl;
-    }
-    return 0;
-}
-""".trimIndent() + "\n"
-        )
-
-        writeInternalSync(
-            "csharp/Program.cs",
-            """
-using System;
-
-class Program {
-    static int DoubleValue(int x) {
-        return x * 2;
-    }
-
-    static void Main(string[] args) {
-        string ide = "CodeMob";
-        Console.WriteLine($"Hello from {ide} C# Engine!");
-        for (int i = 1; i <= 4; i++) {
-            Console.WriteLine($"2 * {i} = {DoubleValue(i)}");
+            resolver.openOutputStream(targetUri, "wt")?.bufferedWriter()?.use { it.write(content) }
+            if (existingUri == null) {
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(targetUri, done, null, null)
+            }
+        } catch (_: Exception) {
+            // Keep app-specific Downloads copy authoritative if MediaStore write is restricted by device policy
         }
-    }
-}
-""".trimIndent() + "\n"
-        )
     }
 
     // ---------------------------------------------------------
-    // Internal File Path Safety
+    // Local Path Safety
     // ---------------------------------------------------------
-    private fun resolveInternalSafe(relativePath: String): File {
+    private fun resolveLocalSafe(relativePath: String): File {
+        val root = activeLocalRoot()
         val cleaned = relativePath.trim().trimStart('/')
-        val target = File(internalRootDir, cleaned).canonicalFile
-        val canonicalRoot = internalRootDir.canonicalFile
+        val target = File(root, cleaned).canonicalFile
+        val canonicalRoot = root.canonicalFile
         require(target.path == canonicalRoot.path || target.path.startsWith(canonicalRoot.path + File.separator)) {
             "Invalid path outside workspace: $relativePath"
         }
         return target
     }
 
-    private fun writeInternalSync(relativePath: String, content: String) {
-        val file = resolveInternalSafe(relativePath)
+    private fun writeLocalSync(relativePath: String, content: String) {
+        val file = resolveLocalSafe(relativePath)
         file.parentFile?.mkdirs()
         file.writeText(content)
+        mountedLocalRepoName?.let { repo ->
+            mirrorToPublicDownloads(repo, relativePath, content)
+        }
     }
 
     // ---------------------------------------------------------
@@ -349,7 +338,7 @@ class Program {
     }
 
     // ---------------------------------------------------------
-    // Unified Public Workspace API (SAF + Internal + External)
+    // Unified Public Workspace API (SAF + Downloads Clone + Local + External)
     // ---------------------------------------------------------
     suspend fun listFlatTree(expandedDirs: Set<String>): List<WorkspaceNode> = withContext(Dispatchers.IO) {
         val result = mutableListOf<WorkspaceNode>()
@@ -380,7 +369,8 @@ class Program {
             }
             walkSaf(rootDocId, "", 0)
         } else {
-            fun walkInternal(dir: File, prefix: String, depth: Int) {
+            val root = activeLocalRoot()
+            fun walkLocal(dir: File, prefix: String, depth: Int) {
                 val children = dir.listFiles()?.sortedWith(
                     compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
                 ) ?: return
@@ -398,14 +388,13 @@ class Program {
                         )
                     )
                     if (child.isDirectory && rel in expandedDirs) {
-                        walkInternal(child, rel, depth + 1)
+                        walkLocal(child, rel, depth + 1)
                     }
                 }
             }
-            if (internalRootDir.exists()) walkInternal(internalRootDir, "", 0)
+            if (root.exists()) walkLocal(root, "", 0)
         }
 
-        // Append individually opened external device files at top level
         for (extKey in externalFileUris.keys.sorted()) {
             val fileName = extKey.substringAfterLast('/')
             result.add(
@@ -438,16 +427,17 @@ class Program {
             }
             walkSaf(rootDocId, "", 0)
         } else {
-            fun walkInternal(dir: File, prefix: String) {
+            val root = activeLocalRoot()
+            fun walkLocal(dir: File, prefix: String) {
                 val children = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: return
                 for (child in children) {
                     if (child.name == ".git" || child.name.startsWith(".codemob")) continue
                     val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
-                    if (child.isDirectory) walkInternal(child, rel)
+                    if (child.isDirectory) walkLocal(child, rel)
                     else files.add(rel)
                 }
             }
-            if (internalRootDir.exists()) walkInternal(internalRootDir, "")
+            if (root.exists()) walkLocal(root, "")
         }
         files.sorted()
     }
@@ -470,7 +460,7 @@ class Program {
                     )
                 }
         } else {
-            val dir = if (relativeDir.isBlank()) internalRootDir else resolveInternalSafe(relativeDir)
+            val dir = if (relativeDir.isBlank()) activeLocalRoot() else resolveLocalSafe(relativeDir)
             if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
             dir.listFiles()
                 ?.filter { it.name != ".git" && !it.name.startsWith(".codemob") }
@@ -499,7 +489,7 @@ class Program {
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
             context.contentResolver.openInputStream(docUri)?.bufferedReader()?.use { it.readText() } ?: ""
         } else {
-            val file = resolveInternalSafe(relativePath)
+            val file = resolveLocalSafe(relativePath)
             if (file.exists() && file.isFile) file.readText() else ""
         }
     }
@@ -509,7 +499,7 @@ class Program {
         if (mountedTreeUri != null) {
             resolveSafDocId(relativePath) != null
         } else {
-            resolveInternalSafe(relativePath).exists()
+            resolveLocalSafe(relativePath).exists()
         }
     }
 
@@ -535,7 +525,7 @@ class Program {
             }
             context.contentResolver.openOutputStream(targetUri, "wt")?.bufferedWriter()?.use { it.write(content) }
         } else {
-            writeInternalSync(relativePath, content)
+            writeLocalSync(relativePath, content)
         }
     }
 
@@ -548,10 +538,9 @@ class Program {
                 writeFile(clean, initialContent)
                 clean
             } else {
-                val file = resolveInternalSafe(clean)
+                val file = resolveLocalSafe(clean)
                 require(!file.exists()) { "File already exists: $clean" }
-                file.parentFile?.mkdirs()
-                file.writeText(initialContent)
+                writeLocalSync(clean, initialContent)
                 clean
             }
         }
@@ -565,7 +554,7 @@ class Program {
                 check(ensureSafDirectory(clean) != null) { "Could not create folder on device: $clean" }
                 clean
             } else {
-                val dir = resolveInternalSafe(clean)
+                val dir = resolveLocalSafe(clean)
                 require(!dir.exists()) { "Folder already exists: $clean" }
                 check(dir.mkdirs()) { "Could not create folder: $clean" }
                 clean
@@ -589,9 +578,9 @@ class Program {
                 safDocIdCache[newRel] = DocumentsContract.getDocumentId(renamedUri)
                 newRel
             } else {
-                val source = resolveInternalSafe(oldRelativePath)
+                val source = resolveLocalSafe(oldRelativePath)
                 require(source.exists()) { "Item not found" }
-                val dest = resolveInternalSafe(newRel)
+                val dest = resolveLocalSafe(newRel)
                 require(!dest.exists()) { "Item '$cleanNew' already exists" }
                 check(source.renameTo(dest)) { "Rename failed" }
                 newRel
@@ -612,7 +601,7 @@ class Program {
                 check(DocumentsContract.deleteDocument(context.contentResolver, docUri)) { "Could not delete $relativePath" }
                 safDocIdCache.remove(relativePath)
             } else {
-                val target = resolveInternalSafe(relativePath)
+                val target = resolveLocalSafe(relativePath)
                 require(target.exists()) { "Item not found" }
                 check(target.deleteRecursively()) { "Could not delete $relativePath" }
             }
@@ -637,18 +626,18 @@ class Program {
 
     suspend fun restoreSnapshot(snapshot: Map<String, String>) = withContext(Dispatchers.IO) {
         if (mountedTreeUri != null) {
-            // Update/create files from snapshot without wiping unrelated device folders dangerously
             for ((rel, content) in snapshot) {
                 writeFile(rel, content)
             }
         } else {
-            internalRootDir.listFiles()?.forEach { child ->
+            val root = activeLocalRoot()
+            root.listFiles()?.forEach { child ->
                 if (child.name != ".git" && !child.name.startsWith(".codemob")) {
                     child.deleteRecursively()
                 }
             }
             for ((rel, content) in snapshot) {
-                writeInternalSync(rel, content)
+                writeLocalSync(rel, content)
             }
         }
     }
