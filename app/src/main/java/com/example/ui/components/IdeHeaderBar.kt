@@ -1,5 +1,10 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +38,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -71,6 +77,7 @@ fun IdeHeaderBar(
     onJumpToSymbol: (Int) -> Unit,
     onRunFile: () -> Unit,
     onStopProcess: () -> Unit,
+    onToggleTerminal: () -> Unit,
     onCheckSyntax: () -> Unit,
     onFormatCode: () -> Unit,
     onSaveFile: () -> Unit,
@@ -240,29 +247,52 @@ fun IdeHeaderBar(
                     }
                 }
 
-                // Run / Stop Primary Action
-                if (state.isExecuting) {
-                    IconButton(
-                        onClick = onStopProcess,
-                        modifier = Modifier.testTag("stop_code_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Stop,
-                            contentDescription = "Stop Running Program",
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
-                } else {
-                    IconButton(
-                        onClick = onRunFile,
-                        enabled = state.activeTab != null,
-                        modifier = Modifier.testTag("run_code_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = "Run Active File",
-                            tint = if (state.activeTab != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                // Terminal Toggle Button:
+                // - When no file is open: occupies the Run button's slot
+                // - When a file is opened: shifts left as the Run/Stop button appears in its place
+                IconButton(
+                    onClick = onToggleTerminal,
+                    modifier = Modifier.testTag("header_terminal_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Terminal,
+                        contentDescription = if (state.isTerminalOpen) "Hide Terminal" else "Open Terminal",
+                        tint = if (state.isTerminalOpen) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+
+                // Run / Stop Primary Action (visible only when a file is open)
+                AnimatedVisibility(
+                    visible = state.activeTab != null,
+                    enter = fadeIn() + expandHorizontally(),
+                    exit = fadeOut() + shrinkHorizontally()
+                ) {
+                    if (state.isExecuting) {
+                        IconButton(
+                            onClick = onStopProcess,
+                            modifier = Modifier.testTag("stop_code_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = "Stop Running Program",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onRunFile,
+                            modifier = Modifier.testTag("run_code_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Run Active File",
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                        }
                     }
                 }
 

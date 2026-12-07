@@ -146,6 +146,7 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     private var diagnosticsJob: Job? = null
     private var autoSaveJob: Job? = null
     private var aiSuggestJob: Job? = null
+    private var aiChatJob: Job? = null
     private var executionJob: Job? = null
     private var pendingStdinDeferred: CompletableDeferred<String>? = null
     private var pendingStdinMaskEcho: Boolean = false
@@ -1197,7 +1198,22 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearAiChat() {
-        _uiState.update { it.copy(aiMessages = emptyList(), aiChatError = null) }
+        aiChatJob?.cancel()
+        aiChatJob = null
+        _uiState.update { it.copy(aiMessages = emptyList(), isAiChatLoading = false, aiChatError = null) }
+    }
+
+    fun stopAiChatGeneration() {
+        aiChatJob?.cancel()
+        aiChatJob = null
+        _uiState.update { state ->
+            val cleaned = if (state.aiMessages.lastOrNull()?.let { !it.isUser && it.content.isBlank() } == true) {
+                state.aiMessages.dropLast(1)
+            } else {
+                state.aiMessages
+            }
+            state.copy(aiMessages = cleaned, isAiChatLoading = false)
+        }
     }
 
     fun sendAiChatMessage(rawPrompt: String) {
@@ -1222,42 +1238,86 @@ class CodeMobViewModel(application: Application) : AndroidViewModel(application)
             )
         } else null
 
-        val priorHistory = stateSnapshot.aiMessages
+        val priorHistory = stateSnapshot.aiMessages.filter { it.content.isNotBlank() }
         val userMsg = AiChatMessage(id = aiMsgSeq++, isUser = true, content = prompt)
+        val botId = aiMsgSeq++
+        val streamingBotMsg = AiChatMessage(id = botId, isUser = false, content = "")
+
         _uiState.update {
             it.copy(
-                aiMessages = it.aiMessages + userMsg,
+                aiMessages = it.aiMessages + userMsg + streamingBotMsg,
                 isAiChatLoading = true,
                 aiChatError = null
             )
         }
 
-        viewModelScope.launch {
-            AiAssistantClient.sendChatMessage(
-                config = config,
-                history = priorHistory,
-                userPrompt = prompt,
-                activeCodeContext = activeContext
-            ).fold(
-                onSuccess = { reply ->
-                    val botMsg = AiChatMessage(id = aiMsgSeq++, isUser = false, content = reply)
-                    _uiState.update {
-                        it.copy(
-                            aiMessages = it.aiMessages + botMsg,
-                            isAiChatLoading = false,
-                            aiChatError = null
-                        )
+        aiChatJob?.cancel()
+        aiChatJob = viewModelScope.launch {
+            val streamedBuffer = StringBuilder()
+            try {
+                AiAssistantClient.streamChatMessage(
+                    config = config,
+                    history = priorHistory,
+                    userPrompt = prompt,
+                    activeCodeContext = activeContext,
+                    onDelta = { delta ->
+                        streamedBuffer.append(delta)
+                        val liveText = streamedBuffer.toString()
+                        _uiState.update { state ->
+                            state.copy(
+                                aiMessages = state.aiMessages.map { msg ->
+                                    if (msg.id == botId) msg.copy(content = liveText) else msg
+                                }
+                            )
+                        }
+                    },
+                    onModelFallback = { notice ->
+                        postStatus(notice)
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isAiChatLoading = false,
-                            aiChatError = err.message ?: "AI request failed."
-                        )
+                ).fold(
+                    onSuccess = { streamResult ->
+                        _uiState.update { state ->
+                            state.copy(
+                                aiMessages = state.aiMessages.map { msg ->
+                                    if (msg.id == botId) msg.copy(content = streamResult.fullText) else msg
+                                },
+                                isAiChatLoading = false,
+                                aiChatError = null
+                            )
+                        }
+                        if (streamResult.fallbackNotice != null) {
+                            updateSettings { it.copy(aiModel = streamResult.usedModel) }
+                            postStatus(streamResult.fallbackNotice)
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { state ->
+                            val updatedMsgs = if (streamedBuffer.isEmpty()) {
+                                state.aiMessages.filterNot { it.id == botId }
+                            } else {
+                                state.aiMessages
+                            }
+                            state.copy(
+                                aiMessages = updatedMsgs,
+                                isAiChatLoading = false,
+                                aiChatError = err.message ?: "AI request failed."
+                            )
+                        }
                     }
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                _uiState.update { state ->
+                    val updatedMsgs = if (streamedBuffer.isEmpty()) {
+                        state.aiMessages.filterNot { it.id == botId }
+                    } else {
+                        state.aiMessages
+                    }
+                    state.copy(aiMessages = updatedMsgs, isAiChatLoading = false)
                 }
-            )
+                throw ce
+            } finally {
+                aiChatJob = null
+            }
         }
     }
 

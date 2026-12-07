@@ -38,6 +38,8 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -81,6 +83,7 @@ fun AiChatScreen(
     state: IdeUiState,
     onClose: () -> Unit,
     onSendPrompt: (String) -> Unit,
+    onStopGeneration: () -> Unit,
     onToggleIncludeFile: () -> Unit,
     onClearChat: () -> Unit,
     onInsertCodeSnippet: (String) -> Unit,
@@ -90,12 +93,14 @@ fun AiChatScreen(
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
     var promptText by remember { mutableStateOf("") }
+    var showInlineConfig by remember { mutableStateOf(false) }
     val hasApiKey = state.settings.aiApiKey.trim().isNotEmpty()
     val provider = AiProvider.fromId(state.settings.aiProvider)
+    val lastMsgLen = state.aiMessages.lastOrNull()?.content?.length ?: 0
 
-    LaunchedEffect(state.aiMessages.size, state.isAiChatLoading) {
+    LaunchedEffect(state.aiMessages.size, lastMsgLen) {
         if (state.aiMessages.isNotEmpty()) {
-            listState.animateScrollToItem(state.aiMessages.lastIndex)
+            listState.scrollToItem(state.aiMessages.lastIndex)
         }
     }
 
@@ -160,6 +165,18 @@ fun AiChatScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                if (hasApiKey) {
+                    IconButton(
+                        onClick = { showInlineConfig = !showInlineConfig },
+                        modifier = Modifier.testTag("ai_chat_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Configure AI Model & Key",
+                            tint = if (showInlineConfig) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 if (state.aiMessages.isNotEmpty()) {
                     IconButton(
                         onClick = onClearChat,
@@ -175,10 +192,13 @@ fun AiChatScreen(
             }
             HorizontalDivider(thickness = 1.dp, color = syntax.hairline)
 
-            if (!hasApiKey) {
+            if (!hasApiKey || showInlineConfig) {
                 AiKeySetupCard(
                     settings = state.settings,
-                    onUpdateSettings = onUpdateSettings,
+                    onUpdateSettings = { updater ->
+                        onUpdateSettings(updater)
+                        showInlineConfig = false
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
@@ -322,33 +342,19 @@ fun AiChatScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(state.aiMessages, key = { it.id }) { msg ->
+                            val isStreamingThis = state.isAiChatLoading &&
+                                !msg.isUser &&
+                                msg.id == state.aiMessages.lastOrNull()?.id
                             AiChatBubble(
                                 message = msg,
+                                isStreaming = isStreamingThis,
+                                activeModelLabel = state.settings.aiModel.ifBlank { provider.defaultModel },
                                 onCopy = { text -> clipboard.setText(AnnotatedString(text)) },
                                 onInsertCode = { snippet ->
                                     onInsertCodeSnippet(snippet)
                                     onClose()
                                 }
                             )
-                        }
-                        if (state.isAiChatLoading) {
-                            item(key = "ai_loading") {
-                                Row(
-                                    modifier = Modifier.padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        text = "Thinking...",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -419,35 +425,53 @@ fun AiChatScreen(
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            val q = promptText.trim()
-                            if (q.isNotEmpty() && !state.isAiChatLoading) {
-                                onSendPrompt(q)
-                                promptText = ""
-                            }
-                        },
-                        enabled = promptText.isNotBlank() && !state.isAiChatLoading,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (promptText.isNotBlank() && !state.isAiChatLoading)
-                                    MaterialTheme.colorScheme.primary
-                                else
-                                    MaterialTheme.colorScheme.surfaceVariant
+                    if (state.isAiChatLoading) {
+                        IconButton(
+                            onClick = onStopGeneration,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .testTag("ai_chat_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = "Stop AI Generation",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(19.dp)
                             )
-                            .testTag("ai_chat_send_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Send AI Message",
-                            tint = if (promptText.isNotBlank() && !state.isAiChatLoading)
-                                MaterialTheme.colorScheme.onPrimary
-                            else
-                                MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                val q = promptText.trim()
+                                if (q.isNotEmpty()) {
+                                    onSendPrompt(q)
+                                    promptText = ""
+                                }
+                            },
+                            enabled = promptText.isNotBlank(),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (promptText.isNotBlank())
+                                        MaterialTheme.colorScheme.primary
+                                    else
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .testTag("ai_chat_send_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send AI Message",
+                                tint = if (promptText.isNotBlank())
+                                    MaterialTheme.colorScheme.onPrimary
+                                else
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -557,6 +581,32 @@ private fun AiKeySetupCard(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                // Fast verified preset model chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    selectedProvider.presetModels.forEach { preset ->
+                        val picked = modelDraft.trim().equals(preset, ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = if (picked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.clickable { modelDraft = preset }
+                        ) {
+                            Text(
+                                text = preset,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.sp,
+                                fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (picked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
                 if (selectedProvider == AiProvider.OPENAI) {
                     OutlinedTextField(
                         value = baseUrlDraft,
@@ -626,6 +676,8 @@ private fun parseMessageSegments(content: String): List<ParsedSegment> {
 @Composable
 private fun AiChatBubble(
     message: AiChatMessage,
+    isStreaming: Boolean,
+    activeModelLabel: String,
     onCopy: (String) -> Unit,
     onInsertCode: (String) -> Unit
 ) {
@@ -665,15 +717,35 @@ private fun AiChatBubble(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    segments.forEach { seg ->
-                        when (seg) {
-                            is ParsedSegment.TextBlock -> {
-                                Text(
-                                    text = seg.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = textColor
-                                )
-                            }
+                    if (isStreaming && message.content.isBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Streaming from $activeModelLabel...",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        segments.forEachIndexed { idx, seg ->
+                            when (seg) {
+                                is ParsedSegment.TextBlock -> {
+                                    val displayText = if (isStreaming && idx == segments.lastIndex) {
+                                        "${seg.text} ▍"
+                                    } else {
+                                        seg.text
+                                    }
+                                    Text(
+                                        text = displayText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = textColor
+                                    )
+                                }
                             is ParsedSegment.CodeBlock -> {
                                 Column(
                                     modifier = Modifier
@@ -747,6 +819,7 @@ private fun AiChatBubble(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }

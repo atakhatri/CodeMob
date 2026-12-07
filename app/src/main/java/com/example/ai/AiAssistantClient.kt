@@ -1,32 +1,51 @@
 package com.example.ai
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 enum class AiProvider(
     val id: String,
     val displayName: String,
     val defaultModel: String,
-    val keyHint: String
+    val keyHint: String,
+    val presetModels: List<String>
 ) {
     GEMINI(
         id = "gemini",
         displayName = "Gemini API",
         defaultModel = "gemini-2.5-flash",
-        keyHint = "AIza..."
+        keyHint = "AIza...",
+        presetModels = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.5-pro"
+        )
     ),
     OPENAI(
         id = "openai",
         displayName = "OpenAI / Compatible",
         defaultModel = "gpt-4o-mini",
-        keyHint = "sk-..."
+        keyHint = "sk-...",
+        presetModels = listOf(
+            "gpt-4o-mini",
+            "gpt-4.1-mini",
+            "gpt-4o"
+        )
     );
 
     companion object {
@@ -42,7 +61,11 @@ data class AiConfig(
     val baseUrl: String = ""
 ) {
     val isConfigured: Boolean get() = apiKey.trim().isNotEmpty()
-    val effectiveModel: String get() = model.trim().ifBlank { provider.defaultModel }
+    val effectiveModel: String
+        get() = model.trim()
+            .removePrefix("models/")
+            .trim()
+            .ifBlank { provider.defaultModel }
 }
 
 data class AiChatMessage(
@@ -59,16 +82,90 @@ data class ActiveCodeContext(
     val diagnosticsSummary: String
 )
 
+data class AiStreamResult(
+    val fullText: String,
+    val usedModel: String,
+    val fallbackNotice: String? = null
+)
+
+private class HttpApiException(
+    val statusCode: Int,
+    override val message: String
+) : RuntimeException(message)
+
 object AiAssistantClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client: OkHttpClient by lazy {
+    // Streaming client: fast connect, responsive per-chunk read timeout, hard call timeout
+    private val streamClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(90, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
+    }
+
+    // Fast lightweight client for accessory-key suggestions & model checks
+    private val quickClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Streams AI chat tokens in real time via SSE for both Gemini and OpenAI-compatible APIs.
+     * Automatically recovers from unavailable/mistyped Gemini model names (HTTP 404) by falling
+     * back to fast production Gemini Flash models while notifying the caller.
+     */
+    suspend fun streamChatMessage(
+        config: AiConfig,
+        history: List<AiChatMessage>,
+        userPrompt: String,
+        activeCodeContext: ActiveCodeContext?,
+        onDelta: (String) -> Unit,
+        onModelFallback: ((String) -> Unit)? = null
+    ): Result<AiStreamResult> = withContext(Dispatchers.IO) {
+        try {
+            val apiKey = config.apiKey.trim()
+            require(apiKey.isNotEmpty()) { "Enter your API key in AI Settings to chat with CodeMob AI." }
+
+            val systemPrompt = buildSystemPrompt(activeCodeContext)
+            val recentHistory = history.takeLast(12)
+
+            val result = when (config.provider) {
+                AiProvider.GEMINI -> streamGeminiWithFallback(
+                    requestedModel = config.effectiveModel,
+                    apiKey = apiKey,
+                    systemPrompt = systemPrompt,
+                    history = recentHistory,
+                    userPrompt = userPrompt,
+                    onDelta = onDelta,
+                    onModelFallback = onModelFallback
+                )
+                AiProvider.OPENAI -> {
+                    val text = streamOpenAiChat(
+                        config = config,
+                        apiKey = apiKey,
+                        systemPrompt = systemPrompt,
+                        history = recentHistory,
+                        userPrompt = userPrompt,
+                        onDelta = onDelta
+                    )
+                    AiStreamResult(fullText = text, usedModel = config.effectiveModel)
+                }
+            }
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     suspend fun sendChatMessage(
@@ -76,34 +173,13 @@ object AiAssistantClient {
         history: List<AiChatMessage>,
         userPrompt: String,
         activeCodeContext: ActiveCodeContext?
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val apiKey = config.apiKey.trim()
-            require(apiKey.isNotEmpty()) { "Enter your API key in AI Settings to chat with CodeMob AI." }
-
-            val systemPrompt = buildString {
-                appendLine("You are CodeMob AI, a concise, expert mobile IDE coding assistant.")
-                appendLine("Give clear, accurate explanations and clean fenced code blocks (```language ... ```) when writing or fixing code.")
-                appendLine("Keep responses focused and readable on a mobile screen.")
-                if (activeCodeContext != null) {
-                    appendLine()
-                    appendLine("--- Active File Context ---")
-                    appendLine("File: ${activeCodeContext.fileName} (${activeCodeContext.languageName})")
-                    if (activeCodeContext.diagnosticsSummary.isNotBlank()) {
-                        appendLine("Diagnostics:\n${activeCodeContext.diagnosticsSummary}")
-                    }
-                    val trimmedCode = activeCodeContext.code.take(6000)
-                    appendLine("Code:\n```${activeCodeContext.languageName.lowercase()}\n$trimmedCode\n```")
-                }
-            }
-
-            val recentHistory = history.takeLast(12)
-            when (config.provider) {
-                AiProvider.GEMINI -> callGeminiChat(config, apiKey, systemPrompt, recentHistory, userPrompt)
-                AiProvider.OPENAI -> callOpenAiChat(config, apiKey, systemPrompt, recentHistory, userPrompt)
-            }
-        }
-    }
+    ): Result<String> = streamChatMessage(
+        config = config,
+        history = history,
+        userPrompt = userPrompt,
+        activeCodeContext = activeCodeContext,
+        onDelta = {}
+    ).map { it.fullText }
 
     suspend fun suggestAccessoryKeys(
         config: AiConfig,
@@ -111,7 +187,7 @@ object AiAssistantClient {
         codeAroundCursor: String,
         currentLinePrefix: String
     ): Result<List<String>> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val apiKey = config.apiKey.trim()
             require(apiKey.isNotEmpty()) { "API key required" }
 
@@ -129,10 +205,482 @@ object AiAssistantClient {
             }
 
             val raw = when (config.provider) {
-                AiProvider.GEMINI -> callGeminiSingle(config, apiKey, systemPrompt, userPrompt, maxTokens = 160)
-                AiProvider.OPENAI -> callOpenAiSingle(config, apiKey, systemPrompt, userPrompt, maxTokens = 160)
+                AiProvider.GEMINI -> callGeminiQuickWithFallback(
+                    requestedModel = config.effectiveModel,
+                    apiKey = apiKey,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    maxTokens = 160
+                )
+                AiProvider.OPENAI -> callOpenAiQuick(
+                    config = config,
+                    apiKey = apiKey,
+                    systemPrompt = systemPrompt,
+                    userPrompt = userPrompt,
+                    maxTokens = 160
+                )
             }
-            parseSuggestedTokens(raw)
+            Result.success(parseSuggestedTokens(raw))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private fun buildSystemPrompt(activeCodeContext: ActiveCodeContext?): String = buildString {
+        appendLine("You are CodeMob AI, a fast, concise, expert mobile IDE coding assistant.")
+        appendLine("Give direct, accurate answers and clean fenced code blocks (```language ... ```) when writing or fixing code.")
+        appendLine("Keep explanations crisp and easy to read on a phone screen.")
+        if (activeCodeContext != null) {
+            appendLine()
+            appendLine("--- Active File Context ---")
+            appendLine("File: ${activeCodeContext.fileName} (${activeCodeContext.languageName})")
+            if (activeCodeContext.diagnosticsSummary.isNotBlank()) {
+                appendLine("Diagnostics:\n${activeCodeContext.diagnosticsSummary}")
+            }
+            val trimmedCode = activeCodeContext.code.take(6000)
+            appendLine("Code:\n```${activeCodeContext.languageName.lowercase()}\n$trimmedCode\n```")
+        }
+    }
+
+    private suspend fun streamGeminiWithFallback(
+        requestedModel: String,
+        apiKey: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>,
+        userPrompt: String,
+        onDelta: (String) -> Unit,
+        onModelFallback: ((String) -> Unit)?
+    ): AiStreamResult {
+        val candidates = linkedSetOf(requestedModel, "gemini-2.5-flash", "gemini-2.0-flash").toList()
+        var lastError: Throwable? = null
+
+        for ((idx, model) in candidates.withIndex()) {
+            val isFallback = idx > 0
+            try {
+                if (isFallback) {
+                    onModelFallback?.invoke("Model '$requestedModel' unavailable — switched to '$model'")
+                }
+                val text = streamGeminiChat(
+                    model = model,
+                    apiKey = apiKey,
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    userPrompt = userPrompt,
+                    disableThinking = supportsZeroThinking(model),
+                    onDelta = onDelta
+                )
+                val notice = if (isFallback) {
+                    "Model '$requestedModel' was not found on Gemini API — auto-switched to '$model'."
+                } else null
+                return AiStreamResult(fullText = text, usedModel = model, fallbackNotice = notice)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (apiErr: HttpApiException) {
+                lastError = apiErr
+                // If thinkingConfig isn't accepted by this model variant, retry same model without it
+                if (apiErr.statusCode == 400 && apiErr.message.contains("thinking", ignoreCase = true)) {
+                    val text = streamGeminiChat(
+                        model = model,
+                        apiKey = apiKey,
+                        systemPrompt = systemPrompt,
+                        history = history,
+                        userPrompt = userPrompt,
+                        disableThinking = false,
+                        onDelta = onDelta
+                    )
+                    val notice = if (isFallback) {
+                        "Model '$requestedModel' was not found on Gemini API — auto-switched to '$model'."
+                    } else null
+                    return AiStreamResult(fullText = text, usedModel = model, fallbackNotice = notice)
+                }
+                // Only fall back to another model if the requested model itself is missing/unsupported (404)
+                val isModelMissing = apiErr.statusCode == 404 ||
+                    apiErr.message.contains("not found", ignoreCase = true) ||
+                    apiErr.message.contains("not supported for generateContent", ignoreCase = true)
+                if (!isModelMissing) {
+                    throw apiErr
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini request failed for model '$requestedModel'.")
+    }
+
+    private fun supportsZeroThinking(model: String): Boolean {
+        val m = model.lowercase()
+        return m.startsWith("gemini-2.5-flash")
+    }
+
+    private suspend fun streamGeminiChat(
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>,
+        userPrompt: String,
+        disableThinking: Boolean,
+        onDelta: (String) -> Unit
+    ): String {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse"
+
+        val contents = JSONArray()
+        for (msg in history) {
+            if (msg.content.isBlank()) continue
+            contents.put(
+                JSONObject().apply {
+                    put("role", if (msg.isUser) "user" else "model")
+                    put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
+                }
+            )
+        }
+        contents.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+            }
+        )
+
+        val genConfig = JSONObject().apply {
+            put("temperature", 0.4)
+            put("maxOutputTokens", 2048)
+            if (disableThinking) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+        }
+
+        val payload = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+            )
+            put("contents", contents)
+            put("generationConfig", genConfig)
+        }
+
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("x-goog-api-key", apiKey)
+            .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
+            .build()
+
+        val call = streamClient.newCall(request)
+        return executeCancellable(call) {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty()
+                    val errMsg = extractJsonErrorMessage(errBody).ifBlank { "HTTP ${resp.code}" }
+                    throw HttpApiException(resp.code, "Gemini API error (${resp.code}): $errMsg")
+                }
+
+                val body = resp.body ?: error("Empty response stream from Gemini API.")
+                val full = StringBuilder()
+                val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
+                val dataBuffer = StringBuilder()
+
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("data:") -> {
+                            dataBuffer.append(line.removePrefix("data:").trim())
+                        }
+                        line.isBlank() && dataBuffer.isNotEmpty() -> {
+                            val chunkJson = dataBuffer.toString()
+                            dataBuffer.setLength(0)
+                            val delta = extractGeminiTextDelta(chunkJson)
+                            if (delta.isNotEmpty()) {
+                                full.append(delta)
+                                onDelta(delta)
+                            }
+                        }
+                    }
+                }
+                if (dataBuffer.isNotEmpty()) {
+                    val delta = extractGeminiTextDelta(dataBuffer.toString())
+                    if (delta.isNotEmpty()) {
+                        full.append(delta)
+                        onDelta(delta)
+                    }
+                }
+
+                full.toString().trim().ifBlank {
+                    error("Gemini returned an empty response. Try switching to gemini-2.5-flash.")
+                }
+            }
+        }
+    }
+
+    internal fun extractGeminiTextDelta(rawJson: String): String {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty() || trimmed == "[DONE]") return ""
+        return runCatching {
+            val json = JSONObject(trimmed)
+            val candidates = json.optJSONArray("candidates") ?: return@runCatching ""
+            val first = candidates.optJSONObject(0) ?: return@runCatching ""
+            val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: return@runCatching ""
+            buildString {
+                for (i in 0 until parts.length()) {
+                    val p = parts.optJSONObject(i) ?: continue
+                    if (p.optBoolean("thought", false)) continue
+                    val t = p.optString("text", "")
+                    if (t.isNotEmpty()) append(t)
+                }
+            }
+        }.getOrDefault("")
+    }
+
+    private suspend fun callGeminiQuickWithFallback(
+        requestedModel: String,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int
+    ): String {
+        val candidates = linkedSetOf(requestedModel, "gemini-2.5-flash", "gemini-2.0-flash").toList()
+        var lastError: Throwable? = null
+        for (model in candidates) {
+            try {
+                return callGeminiQuick(model, apiKey, systemPrompt, userPrompt, maxTokens, supportsZeroThinking(model))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (apiErr: HttpApiException) {
+                lastError = apiErr
+                if (apiErr.statusCode == 400 && apiErr.message.contains("thinking", ignoreCase = true)) {
+                    return callGeminiQuick(model, apiKey, systemPrompt, userPrompt, maxTokens, false)
+                }
+                if (apiErr.statusCode != 404 && !apiErr.message.contains("not found", ignoreCase = true)) {
+                    throw apiErr
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini quick request failed.")
+    }
+
+    private suspend fun callGeminiQuick(
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        disableThinking: Boolean
+    ): String {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+        val genConfig = JSONObject().apply {
+            put("temperature", 0.2)
+            put("maxOutputTokens", maxTokens)
+            if (disableThinking) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+        }
+        val payload = JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+            )
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                    }
+                )
+            )
+            put("generationConfig", genConfig)
+        }
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .build()
+
+        val call = quickClient.newCall(request)
+        return executeCancellable(call) {
+            call.execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errMsg = extractJsonErrorMessage(body).ifBlank { "HTTP ${resp.code}" }
+                    throw HttpApiException(resp.code, "Gemini API error (${resp.code}): $errMsg")
+                }
+                extractGeminiTextDelta(body).trim().ifBlank { error("Empty response from Gemini API.") }
+            }
+        }
+    }
+
+    private suspend fun streamOpenAiChat(
+        config: AiConfig,
+        apiKey: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>,
+        userPrompt: String,
+        onDelta: (String) -> Unit
+    ): String {
+        val url = resolveOpenAiUrl(config.baseUrl)
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            for (msg in history) {
+                if (msg.content.isBlank()) continue
+                put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", msg.content))
+            }
+            put(JSONObject().put("role", "user").put("content", userPrompt))
+        }
+        val payload = JSONObject().apply {
+            put("model", config.effectiveModel)
+            put("messages", messages)
+            put("temperature", 0.4)
+            put("max_tokens", 2048)
+            put("stream", true)
+        }
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("Authorization", "Bearer $apiKey")
+            .header("Accept", "text/event-stream")
+            .header("Content-Type", "application/json")
+            .build()
+
+        val call = streamClient.newCall(request)
+        return executeCancellable(call) {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty()
+                    val errMsg = extractJsonErrorMessage(errBody).ifBlank { "HTTP ${resp.code}" }
+                    throw HttpApiException(resp.code, "AI API error (${resp.code}): $errMsg")
+                }
+
+                val contentType = resp.header("Content-Type").orEmpty()
+                val body = resp.body ?: error("Empty response from AI provider.")
+
+                // Fallback if a custom OpenAI-compatible proxy ignores stream=true and returns plain JSON
+                if (contentType.contains("application/json", ignoreCase = true)) {
+                    val raw = body.string()
+                    val text = extractOpenAiFullContent(raw)
+                    if (text.isNotEmpty()) {
+                        onDelta(text)
+                        return@use text
+                    }
+                    error("Empty response from AI provider.")
+                }
+
+                val full = StringBuilder()
+                val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val data = line.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    val delta = extractOpenAiStreamDelta(data)
+                    if (delta.isNotEmpty()) {
+                        full.append(delta)
+                        onDelta(delta)
+                    }
+                }
+                full.toString().trim().ifBlank { error("Empty response from AI provider.") }
+            }
+        }
+    }
+
+    private suspend fun callOpenAiQuick(
+        config: AiConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int
+    ): String {
+        val url = resolveOpenAiUrl(config.baseUrl)
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            put(JSONObject().put("role", "user").put("content", userPrompt))
+        }
+        val payload = JSONObject().apply {
+            put("model", config.effectiveModel)
+            put("messages", messages)
+            put("temperature", 0.2)
+            put("max_tokens", maxTokens)
+        }
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .build()
+
+        val call = quickClient.newCall(request)
+        return executeCancellable(call) {
+            call.execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errMsg = extractJsonErrorMessage(body).ifBlank { "HTTP ${resp.code}" }
+                    throw HttpApiException(resp.code, "AI API error (${resp.code}): $errMsg")
+                }
+                extractOpenAiFullContent(body).ifBlank { error("Empty response from AI provider.") }
+            }
+        }
+    }
+
+    private fun resolveOpenAiUrl(rawBaseUrl: String): String {
+        val rawBase = rawBaseUrl.trim().trimEnd('/')
+        val url = when {
+            rawBase.isEmpty() -> "https://api.openai.com/v1/chat/completions"
+            rawBase.endsWith("/chat/completions") -> rawBase
+            rawBase.endsWith("/v1") -> "$rawBase/chat/completions"
+            else -> "$rawBase/v1/chat/completions"
+        }
+        require(url.startsWith("https://", ignoreCase = true)) {
+            "Custom AI endpoint must use HTTPS."
+        }
+        return url
+    }
+
+    internal fun extractOpenAiStreamDelta(rawJson: String): String {
+        if (rawJson.isBlank() || rawJson == "[DONE]") return ""
+        return runCatching {
+            val json = JSONObject(rawJson)
+            val choices = json.optJSONArray("choices") ?: return@runCatching ""
+            val delta = choices.optJSONObject(0)?.optJSONObject("delta") ?: return@runCatching ""
+            if (delta.isNull("content")) "" else delta.optString("content", "")
+        }.getOrDefault("")
+    }
+
+    private fun extractOpenAiFullContent(rawJson: String): String {
+        return runCatching {
+            val json = JSONObject(rawJson)
+            json.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content", "")
+                .orEmpty()
+                .trim()
+        }.getOrDefault("")
+    }
+
+    private fun extractJsonErrorMessage(body: String): String {
+        if (body.isBlank()) return ""
+        return runCatching {
+            val trimmed = body.trim()
+            if (trimmed.startsWith("[")) {
+                JSONArray(trimmed).optJSONObject(0)?.optJSONObject("error")?.optString("message").orEmpty()
+            } else {
+                JSONObject(trimmed).optJSONObject("error")?.optString("message").orEmpty()
+            }
+        }.getOrDefault("")
+    }
+
+    private suspend fun <T> executeCancellable(call: Call, block: suspend () -> T): T {
+        val job = currentCoroutineContext()[Job]
+        val handle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        return try {
+            block()
+        } finally {
+            handle?.dispose()
         }
     }
 
@@ -181,202 +729,5 @@ object AiAssistantClient {
             if (fallback.isNotEmpty()) return fallback.toList()
         }
         return emptyList()
-    }
-
-    private fun callGeminiChat(
-        config: AiConfig,
-        apiKey: String,
-        systemPrompt: String,
-        history: List<AiChatMessage>,
-        userPrompt: String
-    ): String {
-        val model = config.effectiveModel
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-
-        val contents = JSONArray()
-        for (msg in history) {
-            contents.put(
-                JSONObject().apply {
-                    put("role", if (msg.isUser) "user" else "model")
-                    put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
-                }
-            )
-        }
-        contents.put(
-            JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-            }
-        )
-
-        val payload = JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-            )
-            put("contents", contents)
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.4)
-                    put("maxOutputTokens", 1400)
-                }
-            )
-        }
-
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("x-goog-api-key", apiKey)
-            .header("Content-Type", "application/json")
-            .build()
-
-        return executeAndExtractGemini(request)
-    }
-
-    private fun callGeminiSingle(
-        config: AiConfig,
-        apiKey: String,
-        systemPrompt: String,
-        userPrompt: String,
-        maxTokens: Int
-    ): String {
-        val model = config.effectiveModel
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
-        val payload = JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-            )
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                    }
-                )
-            )
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("temperature", 0.2)
-                    put("maxOutputTokens", maxTokens)
-                }
-            )
-        }
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("x-goog-api-key", apiKey)
-            .header("Content-Type", "application/json")
-            .build()
-        return executeAndExtractGemini(request)
-    }
-
-    private fun executeAndExtractGemini(request: Request): String {
-        client.newCall(request).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val errMsg = runCatching {
-                    JSONObject(body).optJSONObject("error")?.optString("message")
-                }.getOrNull().orEmpty().ifBlank { "HTTP ${resp.code}" }
-                error("Gemini API error: $errMsg")
-            }
-            val json = JSONObject(body)
-            val candidates = json.optJSONArray("candidates")
-            val first = candidates?.optJSONObject(0)
-            val parts = first?.optJSONObject("content")?.optJSONArray("parts")
-            val text = buildString {
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        append(parts.optJSONObject(i)?.optString("text", "").orEmpty())
-                    }
-                }
-            }.trim()
-            return text.ifBlank { error("Empty response from Gemini API.") }
-        }
-    }
-
-    private fun callOpenAiChat(
-        config: AiConfig,
-        apiKey: String,
-        systemPrompt: String,
-        history: List<AiChatMessage>,
-        userPrompt: String
-    ): String {
-        val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", systemPrompt))
-            for (msg in history) {
-                put(JSONObject().put("role", if (msg.isUser) "user" else "assistant").put("content", msg.content))
-            }
-            put(JSONObject().put("role", "user").put("content", userPrompt))
-        }
-        return executeOpenAi(config, apiKey, messages, maxTokens = 1400, temperature = 0.4)
-    }
-
-    private fun callOpenAiSingle(
-        config: AiConfig,
-        apiKey: String,
-        systemPrompt: String,
-        userPrompt: String,
-        maxTokens: Int
-    ): String {
-        val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", systemPrompt))
-            put(JSONObject().put("role", "user").put("content", userPrompt))
-        }
-        return executeOpenAi(config, apiKey, messages, maxTokens = maxTokens, temperature = 0.2)
-    }
-
-    private fun executeOpenAi(
-        config: AiConfig,
-        apiKey: String,
-        messages: JSONArray,
-        maxTokens: Int,
-        temperature: Double
-    ): String {
-        val rawBase = config.baseUrl.trim().trimEnd('/')
-        val url = when {
-            rawBase.isEmpty() -> "https://api.openai.com/v1/chat/completions"
-            rawBase.endsWith("/chat/completions") -> rawBase
-            rawBase.endsWith("/v1") -> "$rawBase/chat/completions"
-            else -> "$rawBase/v1/chat/completions"
-        }
-        require(url.startsWith("https://", ignoreCase = true)) {
-            "Custom AI endpoint must use HTTPS."
-        }
-
-        val payload = JSONObject().apply {
-            put("model", config.effectiveModel)
-            put("messages", messages)
-            put("temperature", temperature)
-            put("max_tokens", maxTokens)
-        }
-
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("Authorization", "Bearer $apiKey")
-            .header("Content-Type", "application/json")
-            .build()
-
-        client.newCall(request).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val errMsg = runCatching {
-                    JSONObject(body).optJSONObject("error")?.optString("message")
-                }.getOrNull().orEmpty().ifBlank { "HTTP ${resp.code}" }
-                error("AI API error: $errMsg")
-            }
-            val json = JSONObject(body)
-            val choices = json.optJSONArray("choices")
-            val content = choices?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?.optString("content", "")
-                .orEmpty()
-                .trim()
-            return content.ifBlank { error("Empty response from AI provider.") }
-        }
     }
 }
